@@ -20,9 +20,9 @@ function cookiesArgs(cookies) {
 }
 
 /** `yt-dlp -J`：只解析，不下载。 */
-export async function probeMedia(bin, url, { cookies, timeoutMs = 60_000 } = {}) {
+export async function probeMedia(bin, url, { cookies, timeoutMs = 60_000, signal } = {}) {
   const args = ['-J', '--no-warnings', '--no-playlist', ...cookiesArgs(cookies), url];
-  const { stdout, stderr, code } = await runProcess(bin, args, { timeoutMs });
+  const { stdout, stderr, code } = await runProcess(bin, args, { timeoutMs, signal });
   if (code !== 0) throw new Error(explainYtdlpError(stderr));
 
   let info;
@@ -118,17 +118,17 @@ function findProduced(outDir, prefix) {
 }
 
 /** 整段 bestaudio。返回落盘路径。 */
-export async function downloadWhole(bin, url, { outDir, cookies, timeoutMs = 240_000 } = {}) {
+export async function downloadWhole(bin, url, { outDir, cookies, timeoutMs = 240_000, signal } = {}) {
   const template = path.join(outDir, 'full.%(ext)s');
   const args = ['-f', 'bestaudio/best', '--no-playlist', '--no-warnings', ...cookiesArgs(cookies), '-o', template, url];
-  const { stderr, code } = await runProcess(bin, args, { timeoutMs });
+  const { stderr, code } = await runProcess(bin, args, { timeoutMs, signal });
   const file = findProduced(outDir, 'full.');
   if (code !== 0 || !file) throw new Error(explainYtdlpError(stderr) || 'yt-dlp 没产出音频文件。');
   return file;
 }
 
 /** 只下 [start, start+seconds) 这一段。失败抛错，由调用方决定要不要回退。 */
-export async function downloadSection(bin, url, { start, seconds, outDir, cookies, timeoutMs = 180_000 } = {}) {
+export async function downloadSection(bin, url, { start, seconds, outDir, cookies, timeoutMs = 180_000, signal } = {}) {
   const end = start + seconds;
   const template = path.join(outDir, `seg-${Math.round(start)}.%(ext)s`);
   const args = [
@@ -137,7 +137,7 @@ export async function downloadSection(bin, url, { start, seconds, outDir, cookie
     '--download-sections', `*${start}-${end}`,
     '-o', template, url,
   ];
-  const { stderr, code } = await runProcess(bin, args, { timeoutMs });
+  const { stderr, code } = await runProcess(bin, args, { timeoutMs, signal });
   const file = findProduced(outDir, `seg-${Math.round(start)}.`);
   if (code !== 0 || !file) throw new Error(explainYtdlpError(stderr) || '区间下载失败。');
   return file;

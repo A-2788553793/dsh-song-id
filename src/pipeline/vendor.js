@@ -80,9 +80,13 @@ function resolveShim(candidate) {
 }
 
 /** 找到一个能跑的 Python。DSH_PYTHON_PATH 最优先（用户明确指定的必须赢）。 */
-export async function resolvePython(env = process.env) {
+export async function resolvePython(env = process.env, { signal, timeoutMs = 20_000 } = {}) {
   const seen = new Set();
   for (const candidate of pythonCandidates(env)) {
+    if (signal?.aborted) {
+      const reason = signal.reason;
+      throw reason instanceof Error ? reason : new Error(String(reason || '操作已取消。'));
+    }
     const real = /\.(cmd|bat)$/i.test(candidate) ? resolveShim(candidate) : candidate;
     if (!real || seen.has(real)) continue;
     seen.add(real);
@@ -93,10 +97,14 @@ export async function resolvePython(env = process.env) {
     }
     try {
       const { code } = await runProcess(real, ['-c', 'import sys;sys.exit(0 if sys.version_info>=(3,9) else 1)'], {
-        timeoutMs: 20_000,
+        timeoutMs: Math.min(timeoutMs, 20_000),
+        signal,
       });
       if (code === 0) return real;
-    } catch { /* 下一个 */ }
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      /* 下一个 */
+    }
   }
   throw new Error(
     '没找到可用的 Python 3.9+（识曲引擎 shazamio 跑在 Python 上）。\n'
@@ -104,40 +112,79 @@ export async function resolvePython(env = process.env) {
   );
 }
 
-async function canImportShazamio(python, dir) {
+async function canImportShazamio(python, dir, { env = process.env, run = runProcess, signal } = {}) {
   try {
-    const { code } = await runProcess(python, ['-c', 'import shazamio'], {
-      env: { ...process.env, PYTHONPATH: dir },
+    const { code } = await run(python, ['-c', 'import shazamio'], {
+      env: { ...env, PYTHONPATH: dir },
       timeoutMs: 40_000,
+      signal,
     });
     return code === 0;
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) throw error;
     return false;
   }
 }
 
+const inflightInstalls = new Map();
+
+function waitWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    const reason = signal.reason;
+    return Promise.reject(reason instanceof Error ? reason : new Error(String(reason || '操作已取消。')));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      const reason = signal.reason;
+      reject(reason instanceof Error ? reason : new Error(String(reason || '操作已取消。')));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
+    );
+  });
+}
+
 /**
  * 确保 shazamio 可用；缺了就装一次。
+ * 同一进程内对同一目录的并发调用共享一次安装，避免并发 pip 写坏目标目录。
  * @returns {Promise<{ok:true, dir:string, installed:boolean}>}
  */
-export async function ensureVendor({ python, timeoutMs = 300_000, log } = {}) {
-  const dir = vendorDir();
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+export async function ensureVendor({ python, env = process.env, timeoutMs = 300_000, log, signal, _run = runProcess } = {}) {
+  const dir = vendorDir(env);
+  const key = path.resolve(dir);
 
-  if (await canImportShazamio(python, dir)) return { ok: true, dir, installed: false };
+  const pending = inflightInstalls.get(key);
+  if (pending) return waitWithSignal(pending, signal);
 
-  log?.('首次使用：正在安装识曲依赖 shazamio（一次性，装到插件自己的 vendor 目录）…');
-  const { stderr, stdout, code } = await runProcess(
-    python,
-    ['-m', 'pip', 'install', '--disable-pip-version-check', '--upgrade', '--target', dir, 'shazamio'],
-    { timeoutMs },
-  );
-  if (code !== 0) {
-    const tail = String(stderr || stdout || '').trim().split(/\r?\n/).slice(-4).join('\n');
-    throw new Error(`装 shazamio 失败：\n${tail}\n\n可以手动跑：\n  ${python} -m pip install --target "${dir}" shazamio`);
-  }
-  if (!(await canImportShazamio(python, dir))) {
-    throw new Error(`shazamio 装到了 ${dir} 但 import 不成功（可能 python 版本太低）。`);
-  }
-  return { ok: true, dir, installed: true };
+  // 同步占坑，避免多个并发调用同时通过 canImportShazamio 后重复执行 pip install。
+  const installPromise = (async () => {
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    if (await canImportShazamio(python, dir, { env, run: _run })) {
+      return { ok: true, dir, installed: false };
+    }
+
+    log?.('首次使用：正在安装识曲依赖 shazamio（一次性，装到插件自己的 vendor 目录）…');
+    const { stderr, stdout, code } = await _run(
+      python,
+      ['-m', 'pip', 'install', '--disable-pip-version-check', '--upgrade', '--target', dir, 'shazamio'],
+      { timeoutMs, env },
+    );
+    if (code !== 0) {
+      const tail = String(stderr || stdout || '').trim().split(/\r?\n/).slice(-4).join('\n');
+      throw new Error(`装 shazamio 失败：\n${tail}\n\n可以手动跑：\n  ${python} -m pip install --target "${dir}" shazamio`);
+    }
+    if (!(await canImportShazamio(python, dir, { env, run: _run }))) {
+      throw new Error(`shazamio 装到了 ${dir} 但 import 不成功（可能 python 版本太低）。`);
+    }
+    return { ok: true, dir, installed: true };
+  })();
+
+  inflightInstalls.set(key, installPromise);
+  installPromise.finally(() => {
+    if (inflightInstalls.get(key) === installPromise) inflightInstalls.delete(key);
+  });
+  return waitWithSignal(installPromise, signal);
 }

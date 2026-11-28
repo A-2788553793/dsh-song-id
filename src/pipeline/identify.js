@@ -47,6 +47,63 @@ const EXTRA_SCAN_POINTS = 7;
  */
 const SHIFT_POINTS = 5;
 
+/** 默认端到端总超时（与 tool-spec.js 声明一致，留出清理余量）。 */
+const DEFAULT_TOTAL_TIMEOUT_MS = 300_000;
+
+function createDeadline(timeoutMs, externalSignal) {
+  const controller = new AbortController();
+  const limit = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Number(timeoutMs)
+    : DEFAULT_TOTAL_TIMEOUT_MS;
+  const expiresAt = Date.now() + limit;
+  const timeoutError = () => new Error(`识曲总耗时超过 ${Math.max(1, Math.round(limit / 1000))} 秒，已中止。`);
+
+  const onExternalAbort = () => {
+    const reason = externalSignal.reason;
+    controller.abort(reason instanceof Error ? reason : new Error(String(reason || '识曲已取消。')));
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) onExternalAbort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const timer = setTimeout(() => {
+    if (!controller.signal.aborted) controller.abort(timeoutError());
+  }, limit);
+  timer.unref?.();
+
+  return {
+    signal: controller.signal,
+    remainingMs() {
+      return Math.max(0, expiresAt - Date.now());
+    },
+    budget(capMs) {
+      const left = expiresAt - Date.now();
+      if (controller.signal.aborted || left <= 0) {
+        if (!controller.signal.aborted) controller.abort(timeoutError());
+        const reason = controller.signal.reason;
+        throw reason instanceof Error ? reason : timeoutError();
+      }
+      return Math.max(1, Math.min(capMs, left));
+    },
+    check() {
+      if (controller.signal.aborted) {
+        const reason = controller.signal.reason;
+        throw reason instanceof Error ? reason : timeoutError();
+      }
+      if (Date.now() >= expiresAt) {
+        const err = timeoutError();
+        controller.abort(err);
+        throw err;
+      }
+    },
+    dispose() {
+      clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
+
 function tmpBase(env) {
   const home = env.DSH_HOME || path.join(os.homedir(), '.dsh');
   return path.join(home, 'storages', 'song-id', 'tmp');
@@ -117,11 +174,28 @@ async function identifyWithDependencies(deps, options = {}) {
     if (cached) return { ...cached, cached: true, elapsedMs: Date.now() - started };
   }
 
+  const deadline = createDeadline(options.timeoutMs, options.signal);
+  try {
+    return await runIdentify(deps, {
+      url, engine, clips, clipSeconds, at, cookies, key, env, log, started, deadline,
+    });
+  } finally {
+    deadline.dispose();
+  }
+}
+
+async function runIdentify(deps, ctx) {
+  const { requireYtdlp, requireFfmpeg, probeMedia, downloadWhole, downloadSection,
+    cutClip, cutClipShifted, resolvePython, ensureVendor, recognizeClips, matchNetease, extractSong } = deps;
+  const { url, engine, clips, clipSeconds, at, cookies, key, env, log, started, deadline } = ctx;
+  const { signal } = deadline;
+
+  deadline.check();
   const ytdlp = requireYtdlp(env);
   const ffmpeg = requireFfmpeg(env);
 
   log('读视频信息…');
-  const info = await probeMedia(ytdlp, url, { cookies });
+  const info = await probeMedia(ytdlp, url, { cookies, timeoutMs: deadline.budget(60_000), signal });
   const duration = info.duration;
   if (!info.hasAudio) throw new Error('这个视频没有音轨，识别不了。');
   if (duration > HARD_LIMIT && at === null) {
@@ -147,30 +221,41 @@ async function identifyWithDependencies(deps, options = {}) {
       log('视频较长，只取需要的片段…');
       try {
         for (const point of points) {
-          const file = await downloadSection(ytdlp, url, { start: point, seconds: clipSeconds + 1, outDir: work, cookies });
+          deadline.check();
+          const file = await downloadSection(ytdlp, url, {
+            start: point, seconds: clipSeconds + 1, outDir: work, cookies,
+            timeoutMs: deadline.budget(180_000), signal,
+          });
           sections.push({ point, path: file });
         }
       } catch (e) {
+        if (signal.aborted) throw e;
         log(`区间下载失败（${e?.message ?? e}），改成整段下载…`);
-        source = await downloadWhole(ytdlp, url, { outDir: work, cookies, timeoutMs: 600_000 });
+        source = await downloadWhole(ytdlp, url, {
+          outDir: work, cookies, timeoutMs: deadline.budget(240_000), signal,
+        });
       }
     } else {
       log('取音频…');
-      source = await downloadWhole(ytdlp, url, { outDir: work, cookies });
+      source = await downloadWhole(ytdlp, url, {
+        outDir: work, cookies, timeoutMs: deadline.budget(240_000), signal,
+      });
     }
 
     const makeClip = async (point, ratio) => {
+      deadline.check();
       const out = path.join(work, `c-${point}-${ratio}.mp3`);
+      const timeoutMs = deadline.budget(60_000);
       if (source) {
         return ratio === 1
-          ? cutClip(ffmpeg, source, { start: point, seconds: clipSeconds, out })
-          : cutClipShifted(ffmpeg, source, { start: point, seconds: clipSeconds, ratio, out });
+          ? cutClip(ffmpeg, source, { start: point, seconds: clipSeconds, out, timeoutMs, signal })
+          : cutClipShifted(ffmpeg, source, { start: point, seconds: clipSeconds, ratio, out, timeoutMs, signal });
       }
       const section = sections.find((item) => item.point === point);
       if (!section) throw new Error('没有可用的音频片段。');
       return ratio === 1
-        ? cutClip(ffmpeg, section.path, { start: 0, seconds: clipSeconds, out })
-        : cutClipShifted(ffmpeg, section.path, { start: 0, seconds: clipSeconds, ratio, out });
+        ? cutClip(ffmpeg, section.path, { start: 0, seconds: clipSeconds, out, timeoutMs, signal })
+        : cutClipShifted(ffmpeg, section.path, { start: 0, seconds: clipSeconds, ratio, out, timeoutMs, signal });
     };
 
     // ── 一轮识别 ────────────────────────────────────────────────────────
@@ -193,10 +278,11 @@ async function identifyWithDependencies(deps, options = {}) {
       // Cache both success and failure per invocation; never reinstall on every round.
       shazamPreparation ??= (async () => {
         try {
-          const python = await resolvePython(env);
-          const vendor = await ensureVendor({ python, log });
+          const python = await resolvePython(env, { signal, timeoutMs: deadline.budget(20_000) });
+          const vendor = await ensureVendor({ python, env, log, signal, timeoutMs: deadline.budget(300_000) });
           return { python, vendor: vendor.dir };
         } catch (error) {
+          if (signal.aborted) throw error;
           shazamUnavailable = true;
           recordEngineError('shazam', error);
           if (engine === 'shazam') throw error;
@@ -207,17 +293,21 @@ async function identifyWithDependencies(deps, options = {}) {
     };
 
     const runRound = async (label, plan, { retryMiss = false } = {}) => {
+      deadline.check();
       const made = [];
       for (const item of plan) {
+        deadline.check();
         try {
           made.push({ ...item, path: await makeClip(item.point, item.ratio) });
         } catch (error) {
+          if (signal.aborted) throw error;
           // Preserve the real point and failure reason even when every clip in a round fails.
           tried.push({ at: item.point, shift: item.ratio !== 1 ? item.ratio : undefined,
             ok: false, stage: 'clip', error: String(error?.message ?? error).trim() || '切片失败，未提供错误详情' });
         }
       }
       if (!made.length) return null;
+      deadline.check();
       log(label);
       const clipPaths = made.map((m) => m.path);
 
@@ -231,16 +321,26 @@ async function identifyWithDependencies(deps, options = {}) {
           ? (async () => {
             const prepared = await prepareShazam();
             if (!prepared) return emptyShazam;
-            return recognizeClips({ ...prepared, clips: clipPaths, retryMiss });
+            return recognizeClips({
+              ...prepared, clips: clipPaths, retryMiss,
+              timeoutMs: deadline.budget(150_000), signal,
+            });
           })()
             .then((r) => ({ ...r, ok: true }), (e) => ({ ok: false, error: e, hit: null, hits: [], tried: [] }))
           : Promise.resolve(emptyShazam),
         wantNetease
-          ? matchNetease({ ffmpeg, clips: clipPaths, workDir: work, log })
+          ? matchNetease({
+            ffmpeg, clips: clipPaths, workDir: work, clipSeconds, log,
+            timeoutMs: deadline.budget(90_000), signal,
+          })
             .then((r) => ({ ...r, ok: true }), (e) => ({ ok: false, error: e, results: [], tried: [] }))
           : Promise.resolve(emptyNetease),
       ]);
 
+      if (signal.aborted) {
+        const reason = signal.reason;
+        throw reason instanceof Error ? reason : new Error(String(reason || '识曲已取消。'));
+      }
       if (engine === 'shazam' && shazamUnavailable) throw shazamSide.error;
       if (!shazamSide.ok) recordEngineError('shazam', shazamSide.error);
       if (!neteaseSide.ok) recordEngineError('netease', neteaseSide.error);

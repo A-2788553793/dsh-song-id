@@ -26,7 +26,7 @@ export function shiftFilter(ratio, sampleRate = SAMPLE_RATE) {
  * 从音频/视频里切出 [start, start+seconds) 并压成 mp3。
  * `-ss` 放在 `-i` 前面是**快速定位**（关键帧跳跃），慢的精确解码没必要。
  */
-export async function cutClip(ffmpeg, src, { start = 0, seconds = 12, out, timeoutMs = 60_000 }) {
+export async function cutClip(ffmpeg, src, { start = 0, seconds = 12, out, timeoutMs = 60_000, signal }) {
   const args = [
     '-hide_banner', '-loglevel', 'error', '-y',
     '-ss', String(start),
@@ -36,7 +36,7 @@ export async function cutClip(ffmpeg, src, { start = 0, seconds = 12, out, timeo
     '-f', 'mp3',
     out,
   ];
-  const { stderr, code } = await runProcess(ffmpeg, args, { timeoutMs });
+  const { stderr, code } = await runProcess(ffmpeg, args, { timeoutMs, signal });
   if (code !== 0) {
     const tail = String(stderr || '').trim().split(/\r?\n/).slice(-2).join(' / ');
     throw new Error(`ffmpeg 切片失败：${tail}`);
@@ -53,7 +53,7 @@ export async function cutClip(ffmpeg, src, { start = 0, seconds = 12, out, timeo
  * 切片 + 变调（更快也更小，用于"原速认不出"的第二轮）。
  * ratio > 1 = 升调加速（可把"降调版"还原回原曲），ratio < 1 = 降调减速。
  */
-export async function cutClipShifted(ffmpeg, src, { start = 0, seconds = 12, ratio = 1.1, out, timeoutMs = 60_000 }) {
+export async function cutClipShifted(ffmpeg, src, { start = 0, seconds = 12, ratio = 1.1, out, timeoutMs = 60_000, signal }) {
   const args = [
     '-hide_banner', '-loglevel', 'error', '-y',
     '-ss', String(start),
@@ -65,7 +65,7 @@ export async function cutClipShifted(ffmpeg, src, { start = 0, seconds = 12, rat
     '-f', 'mp3',
     out,
   ];
-  const { stderr, code } = await runProcess(ffmpeg, args, { timeoutMs });
+  const { stderr, code } = await runProcess(ffmpeg, args, { timeoutMs, signal });
   if (code !== 0) {
     const tail = String(stderr || '').trim().split(/\r?\n/).slice(-2).join(' / ');
     throw new Error(`ffmpeg 变调切片失败：${tail}`);

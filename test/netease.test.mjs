@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { parseNeteasePayload } from '../src/pipeline/netease.js';
+import { parseNeteasePayload, selectWindows } from '../src/pipeline/netease.js';
 
 test('parseNeteasePayload 把网易云结果压成统一的小对象', () => {
   const json = {
@@ -43,4 +43,12 @@ test('parseNeteasePayload 对未命中 / 脏数据不炸', () => {
   assert.equal(dirty[0].title, '只有歌名');
   assert.equal(dirty[0].artist, '');
   assert.equal(dirty[0].url, '');
+});
+
+test('selectWindows skips out-of-range offsets for short clips', () => {
+  assert.deepEqual(selectWindows(5), [0]);
+  assert.deepEqual(selectWindows(6), [0]);
+  assert.deepEqual(selectWindows(7), [0, 6]);
+  assert.deepEqual(selectWindows(12), [0, 6]);
+  assert.deepEqual(selectWindows(undefined), [0, 6]);
 });

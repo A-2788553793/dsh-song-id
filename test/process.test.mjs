@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { runProcess } from '../src/pipeline/ytdlp.js';
+import { findFfmpeg, runProcess } from '../src/pipeline/ytdlp.js';
 
 const LIMIT = 8 * 1024 * 1024;
 const IS_WIN = process.platform === 'win32';
@@ -154,4 +154,27 @@ test('timeout waits for real parent/child termination before rejecting', { timeo
     await outcome;
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('findFfmpeg prefers explicit DSH_FFMPEG_PATH over PATH', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'song-id-ffmpeg-'));
+  try {
+    const exeName = IS_WIN ? 'ffmpeg.exe' : 'ffmpeg';
+    const pathBin = path.join(dir, exeName);
+    const explicitBin = path.join(dir, 'custom-ffmpeg.bin');
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile(pathBin, 'path');
+    await writeFile(explicitBin, 'explicit');
+    const resolved = findFfmpeg({ PATH: dir, DSH_FFMPEG_PATH: explicitBin });
+    assert.equal(resolved, explicitBin);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('AbortSignal terminates a running process tree and rejects', { timeout: 10_000 }, async () => {
+  const controller = new AbortController();
+  const pending = runNode('setInterval(() => {}, 1000);', [], { timeoutMs: 30_000, signal: controller.signal });
+  setTimeout(() => controller.abort(new Error('cancelled by test')), 150);
+  await assert.rejects(pending, /cancelled by test/);
 });

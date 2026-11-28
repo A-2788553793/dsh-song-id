@@ -569,3 +569,30 @@ test('a clip error without a message still prevents caching and receives fallbac
   assert.equal((await f.run({ noCache: false })).cached, false);
   f.assertClean();
 });
+
+test('external AbortSignal cancels identify before calling external dependencies', async (t) => {
+  const f = fixture(t);
+  const controller = new AbortController();
+  controller.abort(new Error('user cancelled'));
+  await assert.rejects(f.run({ signal: controller.signal }), /user cancelled/);
+  assert.equal(f.calls.probeMedia.length, 0);
+});
+
+test('total timeoutMs aborts slow recognition and cleans up temporary directory', async (t) => {
+  const f = fixture(t, {
+    shazam(_rows, _call, state) {
+      const sig = state.calls.recognizeClips.at(-1).signal;
+      return new Promise((_, reject) => {
+        sig.addEventListener('abort', () => reject(sig.reason), { once: true });
+      });
+    },
+    netease(_rows, _call, state) {
+      const sig = state.calls.matchNetease.at(-1).signal;
+      return new Promise((_, reject) => {
+        sig.addEventListener('abort', () => reject(sig.reason), { once: true });
+      });
+    },
+  });
+  await assert.rejects(f.run({ timeoutMs: 80 }), /识曲总耗时超过/);
+  f.assertClean();
+});

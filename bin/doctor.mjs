@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { findYtdlp, runProcess } from '../src/pipeline/ytdlp.js';
+import { findFfmpeg, findYtdlp, runProcess } from '../src/pipeline/ytdlp.js';
 import { resolvePython, vendorDir } from '../src/pipeline/vendor.js';
 
 const ok = (label, detail) => console.log(`✅ ${label}${detail ? ` — ${detail}` : ''}`);
@@ -35,14 +35,7 @@ async function main() {
   }
 
   // 2. ffmpeg
-  const ffmpegName = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
-  let ffmpeg = null;
-  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
-    if (dir && existsSync(path.join(dir, ffmpegName))) {
-      ffmpeg = path.join(dir, ffmpegName);
-      break;
-    }
-  }
+  const ffmpeg = findFfmpeg();
   if (!ffmpeg) {
     bad('ffmpeg', '不在 PATH 上（切片要用）。装一个并放进 PATH，或设 DSH_FFMPEG_PATH');
   } else {

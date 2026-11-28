@@ -59,7 +59,12 @@ export function requireYtdlp(env = process.env) {
   );
 }
 
-export function requireFfmpeg(env = process.env) {
+export function findFfmpeg(env = process.env) {
+  if (env.DSH_FFMPEG_PATH) {
+    try {
+      if (existsSync(env.DSH_FFMPEG_PATH)) return env.DSH_FFMPEG_PATH;
+    } catch { /* ignore */ }
+  }
   const name = `ffmpeg${EXE}`;
   const pathVar = env.PATH || env.Path || '';
   for (const dir of pathVar.split(path.delimiter)) {
@@ -69,7 +74,12 @@ export function requireFfmpeg(env = process.env) {
       if (existsSync(candidate)) return candidate;
     } catch { /* ignore */ }
   }
-  if (env.DSH_FFMPEG_PATH && existsSync(env.DSH_FFMPEG_PATH)) return env.DSH_FFMPEG_PATH;
+  return null;
+}
+
+export function requireFfmpeg(env = process.env) {
+  const bin = findFfmpeg(env);
+  if (bin) return bin;
   throw new Error('没找到 ffmpeg（切片段要用）。装一个并放进 PATH，或用 DSH_FFMPEG_PATH 指定。');
 }
 
@@ -125,8 +135,13 @@ function outputCollector() {
  * Truncation is marked in-band and turns an otherwise successful code into 1.
  * @returns {Promise<{stdout:string, stderr:string, code:number, signal?:string, exitCode?:number|null, stdoutTruncated?:boolean, stderrTruncated?:boolean}>}
  */
-export function runProcess(bin, args, { timeoutMs = 120_000, env = process.env, cwd } = {}) {
+export function runProcess(bin, args, { timeoutMs = 120_000, env = process.env, cwd, signal } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const reason = signal.reason;
+      reject(reason instanceof Error ? reason : new Error(String(reason || '操作已取消。')));
+      return;
+    }
     let child;
     try {
       // POSIX owns a separate process group; Windows uses taskkill /T instead.
@@ -147,12 +162,14 @@ export function runProcess(bin, args, { timeoutMs = 120_000, env = process.env, 
     let escalationTimer;
     let killer;
     const diagnostics = [];
-    const finish = (code, signal) => {
+    let onAbort;
+    const finish = (code, exitSignal) => {
       if (settled || (timeoutError && ((!closed && !cleanupExpired) || !cleanupDone))) return;
       settled = true;
       clearTimeout(timer);
       clearTimeout(cleanupTimer);
       clearTimeout(escalationTimer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       if (timeoutError) {
         timeoutError.message += `\n进程树清理：${diagnostics.join('; ') || 'close 已确认'}`;
         timeoutError.cleanupDiagnostics = diagnostics;
@@ -163,7 +180,7 @@ export function runProcess(bin, args, { timeoutMs = 120_000, env = process.env, 
         const output = { stdout: stdout.finish(), stderr: stderr.finish(stdout.truncated) };
         const truncated = stdout.truncated || stderr.truncated;
         resolve({ ...output, code: truncated && code === 0 ? 1 : (code ?? 1),
-          ...(signal ? { signal } : {}),
+          ...(exitSignal ? { signal: exitSignal } : {}),
           ...(truncated ? { exitCode: code, stdoutTruncated: stdout.truncated, stderrTruncated: stderr.truncated } : {}) });
       }
     };
@@ -172,9 +189,10 @@ export function runProcess(bin, args, { timeoutMs = 120_000, env = process.env, 
       try { process.kill(-child.pid, signal); }
       catch (e) { if (e.code !== 'ESRCH') diagnostics.push(`${signal}: ${e.message}`); }
     };
-    const timer = setTimeout(() => {
-      if (settled) return;
-      timeoutError = new Error(`${path.basename(bin)} 超过 ${Math.round(timeoutMs / 1000)} 秒没结束（${args.slice(0, 2).join(' ')}…）`);
+    const terminateTree = (error) => {
+      if (settled || timeoutError) return;
+      timeoutError = error;
+      clearTimeout(timer);
       // A bounded cleanup window, not an overall pipeline deadline.
       cleanupTimer = setTimeout(() => {
         diagnostics.push(`5000ms 兜底到期，close=${closed}；进程树退出未获完全确认`);
@@ -220,8 +238,18 @@ export function runProcess(bin, args, { timeoutMs = 120_000, env = process.env, 
           finish();
         }, 250);
       }
+    };
+    const timer = setTimeout(() => {
+      terminateTree(new Error(`${path.basename(bin)} 超过 ${Math.round(timeoutMs / 1000)} 秒没结束（${args.slice(0, 2).join(' ')}…）`));
     }, timeoutMs);
     timer.unref?.();
+    if (signal) {
+      onAbort = () => {
+        const reason = signal.reason;
+        terminateTree(reason instanceof Error ? reason : new Error(String(reason || '操作已取消。')));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     child.stdout?.on('data', (chunk) => stdout.write(chunk));
     child.stderr?.on('data', (chunk) => stderr.write(chunk));

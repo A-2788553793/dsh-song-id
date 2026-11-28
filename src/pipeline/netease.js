@@ -20,6 +20,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
+import { songKey } from './song-key.js';
 import { runProcess } from './ytdlp.js';
 
 const AFP_PATH = fileURLToPath(new URL('../../vendor/afp/afp.cjs', import.meta.url));
@@ -37,6 +38,13 @@ const CONCURRENCY = 3;
  */
 const WINDOWS = [0, 6];
 
+/** 根据片段时长筛选有效窗口：至少留出 1 秒音频，避免短片段（如 5 秒）在第 6 秒空跑 ffmpeg。 */
+export function selectWindows(clipSeconds) {
+  if (!Number.isFinite(clipSeconds) || clipSeconds <= 0) return WINDOWS;
+  const usable = WINDOWS.filter((offset) => offset + 1 <= clipSeconds);
+  return usable.length ? usable : [0];
+}
+
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
   + '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -51,7 +59,7 @@ function loadAfp() {
 }
 
 /** 把 mp3 片段（从 offset 秒起）转成 Float32 PCM（3 秒 / 8 kHz / 单声道），喂给指纹器。 */
-async function toPcm(ffmpeg, clipPath, rawPath, offset = 0) {
+async function toPcm(ffmpeg, clipPath, rawPath, offset = 0, { signal } = {}) {
   const { stderr, code } = await runProcess(ffmpeg, [
     '-hide_banner', '-loglevel', 'error', '-y',
     ...(offset > 0 ? ['-ss', String(offset)] : []),
@@ -60,7 +68,7 @@ async function toPcm(ffmpeg, clipPath, rawPath, offset = 0) {
     '-ac', '1', '-ar', String(SAMPLE_RATE),
     '-f', 'f32le',
     rawPath,
-  ], { timeoutMs: 30_000 });
+  ], { timeoutMs: 30_000, signal });
   if (code !== 0) {
     const tail = String(stderr || '').trim().split(/\r?\n/).slice(-2).join(' / ');
     throw new Error(`ffmpeg 转 PCM 失败：${tail}`);
@@ -78,7 +86,7 @@ async function toPcm(ffmpeg, clipPath, rawPath, offset = 0) {
  * 调接口。返回的 result 里每条带 startTime（毫秒），是"在曲库版本里的位置"，
  * 不是视频里的位置 —— 别拿它当命中位置用。
  */
-async function query(fp, { timeoutMs = 15_000 } = {}) {
+async function query(fp, { timeoutMs = 15_000, signal } = {}) {
   const qs = new URLSearchParams({
     sessionId: '0123456789abcdef',
     algorithmCode: 'shazam_v2',
@@ -87,10 +95,12 @@ async function query(fp, { timeoutMs = 15_000 } = {}) {
     times: '1',
     decrypt: '1',
   });
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
   const res = await fetch(`${ENDPOINT}?${qs.toString()}`, {
     method: 'POST',
     headers: { 'User-Agent': UA, Referer: 'https://music.163.com/' },
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: combinedSignal,
   });
   if (!res.ok) throw new Error(`网易云接口返回 HTTP ${res.status}`);
   return res.json();
@@ -129,38 +139,42 @@ export function parseNeteasePayload(json) {
  * @returns {Promise<{results:{index:number, songs:object[]}[], tried:{index:number, ok:boolean, error?:string}[]}>}
  *   results 只含"认出来了"的片段，每个片段最多取接口返回的前 3 条候选。
  */
-export async function matchNetease({ ffmpeg, clips, workDir, timeoutMs = 90_000, log = () => {} }) {
+export async function matchNetease({ ffmpeg, clips, workDir, clipSeconds, timeoutMs = 90_000, log = () => {}, signal }) {
   const results = [];
   const tried = [];
   if (!clips.length) return { results, tried };
 
   const started = Date.now();
+  const windows = selectWindows(clipSeconds);
   let cursor = 0;
 
   const worker = async () => {
     while (cursor < clips.length) {
+      if (signal?.aborted) break;
       const index = cursor;
       cursor += 1;
       const found = [];
       let lastError = '';
-      for (const offset of WINDOWS) {
+      for (const offset of windows) {
+        if (signal?.aborted) break;
         const raw = `${workDir}/ncm-${index}-${offset}.raw`;
         try {
-          const pcm = await toPcm(ffmpeg, clips[index], raw, offset);
+          const pcm = await toPcm(ffmpeg, clips[index], raw, offset, { signal });
           // 片段比窗口短（例如只剩最后几秒）时就没有意义了
           if (pcm.length < SAMPLE_RATE) continue;
           const fp = await loadAfp().GenerateFP(pcm);
-          const json = await query(fp, { timeoutMs: Math.min(timeoutMs, 15_000) });
+          const json = await query(fp, { timeoutMs: Math.min(timeoutMs, 15_000), signal });
           found.push(...parseNeteasePayload(json));
         } catch (e) {
+          if (signal?.aborted) throw e;
           lastError = String(e?.message ?? e);
         }
       }
-      // 不同窗口常常指向同一首，按 歌名+歌手 去重，保留先出现的
+      // 不同窗口常常指向同一首，按保守 歌名+歌手 键去重，保留先出现的
       const seen = new Set();
       const songs = [];
       for (const song of found) {
-        const key = `${song.title}|${song.artist}`;
+        const key = songKey(song);
         if (seen.has(key)) continue;
         seen.add(key);
         songs.push(song);

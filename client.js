@@ -46,19 +46,24 @@ window.__ModuleLoader__.load({
       const [engine, setEngine] = React.useState('auto');
       const [status, setStatus] = React.useState('loading');
       const [error, setError] = React.useState('');
+      const requestSeq = React.useRef(0);
+      const committed = React.useRef('auto');
 
       React.useEffect(() => {
         let alive = true;
+        const seq = ++requestSeq.current;
         fetch(API, { headers: { accept: 'application/json' } })
           .then((res) => res.json())
           .then((data) => {
-            if (!alive) return;
-            setEngine(data?.engine ?? 'auto');
+            if (!alive || seq !== requestSeq.current) return;
+            const loaded = data?.engine ?? 'auto';
+            committed.current = loaded;
+            setEngine(loaded);
             setStatus('ready');
             if (data?.ok === false) setError(String(data?.reason ?? '读取失败'));
           })
           .catch((err) => {
-            if (!alive) return;
+            if (!alive || seq !== requestSeq.current) return;
             setStatus('error');
             setError(String(err?.message ?? err));
           });
@@ -68,7 +73,7 @@ window.__ModuleLoader__.load({
       }, []);
 
       const choose = (value) => {
-        const previous = engine;
+        const seq = ++requestSeq.current;
         setEngine(value);
         setError('');
         fetch(API, {
@@ -78,13 +83,17 @@ window.__ModuleLoader__.load({
         })
           .then((res) => res.json().then((data) => ({ ok: res.ok, data })))
           .then(({ ok, data }) => {
+            if (seq !== requestSeq.current) return;
             if (!ok || data?.ok === false) throw new Error(String(data?.reason ?? '保存失败'));
-            setEngine(data?.engine ?? value);
+            const saved = data?.engine ?? value;
+            committed.current = saved;
+            setEngine(saved);
             setStatus('ready');
           })
           .catch((err) => {
-            // 存不下去就把界面退回去：不能让用户以为已经生效了
-            setEngine(previous);
+            if (seq !== requestSeq.current) return;
+            // 存不下去就把界面退回最近一次已保存的值：不能让用户以为已经生效了
+            setEngine(committed.current);
             setStatus('error');
             setError(String(err?.message ?? err));
           });
