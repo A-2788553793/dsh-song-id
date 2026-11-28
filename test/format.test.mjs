@@ -48,7 +48,7 @@ test('变调命中时明确提醒结论可能不准，并列出一路扫到的�
   assert.match(text, /变调：原速认不出/);
   assert.match(text, /×1.06/);
   assert.match(text, /可能不准/);
-  assert.match(text, /扫到 2 首不同的歌/);
+  assert.match(text, /扫到 2 首歌曲\/版本候选/);
   assert.match(text, /1:15：Song B — Artist B（×1.12 变调）/);
 });
 
@@ -64,6 +64,26 @@ test('未命中时把试过的时间点和建议写出来', () => {
   assert.match(text, /已试：0:30 \/ 1:30/);
   assert.match(text, /at=75/);
   assert.match(text, /no audio/);
+});
+
+test('auto 降级显示依赖错误，不冒充固定单引擎或普通未命中', () => {
+  const base = { requestedEngine: 'auto', engines: ['netease'],
+    engineErrors: [{ engine: 'shazam', message: 'Python missing' }],
+    song: { title: 'Song', artist: 'Artist', engine: 'netease' },
+    matches: [{ title: 'Song', artist: 'Artist', engine: 'netease', engines: ['netease'] }] };
+  const text = formatResult({ ...base, ok: true });
+  assert.match(text, /引擎异常：Shazam — Python missing/);
+  assert.match(text, /自动模式：部分引擎异常/);
+  assert.doesNotMatch(text, /固定只用这一个引擎|Shazam 没认到同一首/);
+  assert.match(formatResult({ ...base, ok: false }), /引擎异常：Shazam — Python missing/);
+});
+
+test('固定引擎保留说明，合并后的跨引擎证据避免错误存疑', () => {
+  const song = { title: 'Ｓｏｎｇ (Live)', artist: 'Artist', engine: 'netease' };
+  assert.match(formatResult({ ok: true, song, requestedEngine: 'netease', engines: ['netease'] }), /固定只用这一个引擎/);
+  const text = formatResult({ ok: true, song, requestedEngine: 'auto', engines: ['shazam', 'netease'],
+    matches: [{ title: 'song (live)', artist: ' artist ', engine: 'netease', engines: ['netease', 'shazam'] }] });
+  assert.doesNotMatch(text, /存疑|固定只用这一个引擎/);
 });
 
 test('缓存读写 + TTL', () => {

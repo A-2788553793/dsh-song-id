@@ -25,6 +25,7 @@ import {
 import { matchNetease } from './netease.js';
 import { recognizeClips, extractSong } from './shazam.js';
 import { normalizeEngine } from './settings.js';
+import { songKey } from './song-key.js';
 import { normalizeUrl, cacheKey } from './url.js';
 import { ensureVendor, resolvePython } from './vendor.js';
 import { requireFfmpeg, requireYtdlp } from './ytdlp.js';
@@ -78,19 +79,25 @@ function uniquePoints(points, existing, minGap) {
   return kept;
 }
 
-/** 去重用的标题指纹：括号里的版本说明（Live / DJ版 / 翻自…）不该让同一首歌算成两首。 */
-function titleKey(title) {
-  return String(title || '')
-    .toLowerCase()
-    .replace(/[（(【\[].*?[）)】\]]/g, '')
-    .replace(/[\s\-_·、,，.!！?？]+/g, '');
+/** Inject external boundaries for offline orchestration tests; production uses the defaults below. */
+export function createIdentifier(overrides = {}) {
+  return identifyWithDependencies.bind(null, {
+    requireYtdlp, requireFfmpeg, probeMedia, downloadWhole, downloadSection,
+    cutClip, cutClipShifted, resolvePython, ensureVendor, recognizeClips, matchNetease, extractSong,
+    ...overrides,
+  });
 }
+
+/** Default entry point used by the plugin and CLI. */
+export const identify = createIdentifier();
 
 /**
  * @param {{url:string, at?:number, clips?:number, clipSeconds?:number, cookies?:string,
  *   engine?:'auto'|'shazam'|'netease', env?:object, log?:Function, noCache?:boolean}} options
  */
-export async function identify(options = {}) {
+async function identifyWithDependencies(deps, options = {}) {
+  const { requireYtdlp, requireFfmpeg, probeMedia, downloadWhole, downloadSection,
+    cutClip, cutClipShifted, resolvePython, ensureVendor, recognizeClips, matchNetease, extractSong } = deps;
   const env = options.env ?? process.env;
   const log = options.log ?? (() => {});
   const started = Date.now();
@@ -104,7 +111,7 @@ export async function identify(options = {}) {
   const cookies = options.cookies || env.DSH_VIDEO_COOKIES || null;
 
   // 引擎进了缓存键：同一时间点换个引擎问，答案可能完全不同，不能拿旧结果糊弄
-  const key = `${cacheKey(url)}|at=${at ?? ''}|n=${clips}|s=${clipSeconds}|e=${engine}`;
+  const key = `v2|${cacheKey(url)}|at=${at ?? ''}|n=${clips}|s=${clipSeconds}|e=${engine}`;
   if (!options.noCache) {
     const cached = cache.get(key, { file: cache.cacheFile(env) });
     if (cached) return { ...cached, cached: true, elapsedMs: Date.now() - started };
@@ -152,23 +159,14 @@ export async function identify(options = {}) {
       source = await downloadWhole(ytdlp, url, { outDir: work, cookies });
     }
 
-    const nearestSection = (point) => {
-      if (!sections.length) return null;
-      let best = sections[0];
-      for (const section of sections) {
-        if (Math.abs(section.point - point) < Math.abs(best.point - point)) best = section;
-      }
-      return best;
-    };
-
     const makeClip = async (point, ratio) => {
-      const out = path.join(work, `c-${Math.round(point)}-${ratio}.mp3`);
+      const out = path.join(work, `c-${point}-${ratio}.mp3`);
       if (source) {
         return ratio === 1
           ? cutClip(ffmpeg, source, { start: point, seconds: clipSeconds, out })
           : cutClipShifted(ffmpeg, source, { start: point, seconds: clipSeconds, ratio, out });
       }
-      const section = nearestSection(point);
+      const section = sections.find((item) => item.point === point);
       if (!section) throw new Error('没有可用的音频片段。');
       return ratio === 1
         ? cutClip(ffmpeg, section.path, { start: 0, seconds: clipSeconds, out })
@@ -181,8 +179,32 @@ export async function identify(options = {}) {
     // 两家的前置不一样：只要网易云时不必装 shazamio（首次安装要下 21MB）；只要 Shazam 时不必起网易云的指纹。
     const wantShazam = engine !== 'netease';
     const wantNetease = engine !== 'shazam';
-    const python = wantShazam ? await resolvePython(env) : null;
-    let vendor = null;
+    const engineErrors = [];
+    const recordEngineError = (name, error) => {
+      const message = String(error?.message ?? error);
+      if (!engineErrors.some((item) => item.engine === name && item.message === message)) {
+        engineErrors.push({ engine: name, message });
+        log(`[${name}] ${message}`);
+      }
+    };
+    let shazamPreparation;
+    let shazamUnavailable = false;
+    const prepareShazam = () => {
+      // Cache both success and failure per invocation; never reinstall on every round.
+      shazamPreparation ??= (async () => {
+        try {
+          const python = await resolvePython(env);
+          const vendor = await ensureVendor({ python, log });
+          return { python, vendor: vendor.dir };
+        } catch (error) {
+          shazamUnavailable = true;
+          recordEngineError('shazam', error);
+          if (engine === 'shazam') throw error;
+          return null;
+        }
+      })();
+      return shazamPreparation;
+    };
 
     const runRound = async (label, plan, { retryMiss = false } = {}) => {
       const made = [];
@@ -192,7 +214,6 @@ export async function identify(options = {}) {
         } catch { /* 某一段切不出来不该毁掉整轮 */ }
       }
       if (!made.length) return null;
-      if (wantShazam && !vendor) vendor = await ensureVendor({ python, log });
       log(label);
       const clipPaths = made.map((m) => m.path);
 
@@ -203,7 +224,11 @@ export async function identify(options = {}) {
       const emptyNetease = { ok: true, results: [], tried: [] };
       const [shazamSide, neteaseSide] = await Promise.all([
         wantShazam
-          ? recognizeClips({ python, vendor: vendor.dir, clips: clipPaths, retryMiss })
+          ? (async () => {
+            const prepared = await prepareShazam();
+            if (!prepared) return emptyShazam;
+            return recognizeClips({ ...prepared, clips: clipPaths, retryMiss });
+          })()
             .then((r) => ({ ...r, ok: true }), (e) => ({ ok: false, error: e, hit: null, hits: [], tried: [] }))
           : Promise.resolve(emptyShazam),
         wantNetease
@@ -212,16 +237,29 @@ export async function identify(options = {}) {
           : Promise.resolve(emptyNetease),
       ]);
 
+      if (engine === 'shazam' && shazamUnavailable) throw shazamSide.error;
+      if (!shazamSide.ok) recordEngineError('shazam', shazamSide.error);
+      if (!neteaseSide.ok) recordEngineError('netease', neteaseSide.error);
+      // Engines also report per-clip failures without rejecting (e.g. missing WASM or request timeout).
+      for (const [name, side] of [['shazam', shazamSide], ['netease', neteaseSide]]) {
+        for (const attempt of side.tried ?? []) {
+          if (attempt.error) recordEngineError(name, attempt.error);
+        }
+      }
+
       // 按片段下标归集两家的命中；同一片段上 Shazam 的元数据更全，优先
       const perIndex = new Map();
       for (const entry of shazamSide.hits ?? []) {
         if (!made[entry.index]) continue;
-        perIndex.set(entry.index, { shazam: extractSong(entry) });
+        const song = extractSong(entry);
+        if (song?.title) perIndex.set(entry.index, { shazam: song });
       }
       for (const item of neteaseSide.results ?? []) {
         if (!made[item.index] || !item.songs?.length) continue;
+        const songs = item.songs.filter((song) => song?.title);
+        if (!songs.length) continue;
         const slot = perIndex.get(item.index) ?? {};
-        slot.netease = item.songs;
+        slot.netease = songs;
         perIndex.set(item.index, slot);
       }
 
@@ -245,9 +283,10 @@ export async function identify(options = {}) {
         const item = made[index];
         const slot = perIndex.get(index);
         if (slot.shazam) {
-          // 这一段 Shazam 已经认出来了：网易云在同一位置给的候选基本都是撞库噪声
-          // （实测原速下网易云会蹦出完全无关的歌，甚至同一首歌的另一个版本）
-          allHits.push({ at: item.point, ratio: item.ratio, song: slot.shazam, engine: 'shazam' });
+          // Keep agreement evidence, but discard conflicting NetEase guesses at this position.
+          const engines = ['shazam'];
+          if (slot.netease?.some((song) => songKey(song) === songKey(slot.shazam))) engines.push('netease');
+          allHits.push({ at: item.point, ratio: item.ratio, song: slot.shazam, engine: 'shazam', engines });
           continue;
         }
         for (const song of (slot.netease ?? []).slice(0, 2)) {
@@ -255,8 +294,8 @@ export async function identify(options = {}) {
         }
       }
 
-      // 第一个有结果的片段就是这一轮的战果；Shazam 有就用 Shazam 的
-      const idx = indexes[0];
+      // Shazam wins across the entire round, not just within the earliest clip.
+      const idx = indexes.find((index) => perIndex.get(index).shazam) ?? indexes[0];
       if (idx === undefined) return null;
       const slot = perIndex.get(idx);
       const item = made[idx];
@@ -272,14 +311,16 @@ export async function identify(options = {}) {
 
     // 轮 2：原速、补扫（只在有整段音频、且用户没指定 at 时做；DJ 串烧里三个点太容易全落空）
     let scanPoints = [];
-    if (!round && source && duration && at === null) {
+    const needsShazamScan = engine === 'auto' && !shazamUnavailable && round?.song.engine === 'netease';
+    if ((!round || needsShazamScan) && source && duration && at === null) {
       const candidates = spreadPoints(duration, EXTRA_SCAN_POINTS);
       scanPoints = uniquePoints(candidates, points, Math.max(clipSeconds, 8));
       if (scanPoints.length) {
-        round = await runRound(
-          `原速没中，再补扫 ${scanPoints.length} 个位置…`,
+        const scanned = await runRound(
+          `原速未获得可靠命中，再补扫 ${scanPoints.length} 个位置…`,
           scanPoints.map((p) => ({ point: p, ratio: 1 })),
         );
+        if (scanned && (!round || scanned.song.engine === 'shazam')) round = scanned;
       }
     }
 
@@ -288,9 +329,12 @@ export async function identify(options = {}) {
     //   b) 只有网易云认出来了 —— 网易云原速的误配率不低（实测会蹦出完全无关的歌），
     //      而它变调后又常常指向真正的 DJ 版。这时不替换主答案，只把变调结果并进候选。
     if (!round || round.song?.engine === 'netease') {
-      const candidates = duration && at === null
-        ? uniquePoints(spreadPoints(duration, 9), [], Math.max(clipSeconds, 8))
-        : uniquePoints([...scanPoints, ...points], [], Math.max(clipSeconds, 8));
+      // With section-only audio, never invent new timestamps for existing bytes.
+      const candidates = !source
+        ? [...new Set(sections.map((section) => section.point))]
+        : duration && at === null
+          ? uniquePoints(spreadPoints(duration, 9), [], Math.max(clipSeconds, 8))
+          : uniquePoints([...scanPoints, ...points], [], Math.max(clipSeconds, 8));
       const shiftBase = candidates.slice(0, SHIFT_POINTS);
       for (const ratio of SHIFT_RATIOS) {
         // 变调片段更容易空手而回，但实测重试的收益不稳定（同一片段两次 74s 中、82s 空），
@@ -300,35 +344,48 @@ export async function identify(options = {}) {
           shiftBase.map((p) => ({ point: p, ratio })),
           { retryMiss: false },
         );
-        if (attempt && !round) round = attempt;
+        if (attempt && (!round || (round.ratio !== 1 && round.song.engine !== 'shazam' && attempt.song.engine === 'shazam'))) {
+          round = attempt;
+        }
       }
     }
 
-    // 把所有位置的命中汇总成"这条视频里扫到的歌"：串烧/混剪不同位置就是不同的歌，
-    // 只报第一首等于骗人。同一个"歌名+歌手"只留最早出现的那次。
-    const matches = [];
-    const seenTitles = new Set();
-    for (const item of allHits) {
+    // Preserve artist/version identity and merge evidence without spending candidate slots.
+    // Representatives prefer original speed, then Shazam metadata, then the earliest time.
+    const rankedHits = [...allHits].sort((a, b) =>
+      Number(a.ratio !== 1) - Number(b.ratio !== 1)
+      || Number(a.engine !== 'shazam') - Number(b.engine !== 'shazam')
+      || a.at - b.at);
+    const bySong = new Map();
+    for (const item of rankedHits) {
       const song = item.song;
       if (!song?.title) continue;
-      const key = titleKey(song.title);
-      if (!key || seenTitles.has(key)) continue;
-      seenTitles.add(key);
-      matches.push({
-        title: song.title,
-        artist: song.artist,
-        at: item.at,
-        shift: item.ratio !== 1 ? item.ratio : null,
-        engine: item.engine ?? 'shazam',
-      });
-      if (matches.length >= 8) break;
+      const key = songKey(song);
+      const engines = item.engines ?? [item.engine];
+      const existing = bySong.get(key);
+      if (existing) {
+        existing.engines = [...new Set([...existing.engines, ...engines])];
+      } else {
+        bySong.set(key, {
+          title: song.title, artist: song.artist, at: item.at,
+          shift: item.ratio !== 1 ? item.ratio : null,
+          engine: item.engine, engines: [...engines],
+        });
+      }
     }
+    // Reserve a slot for the selected answer even when many earlier NetEase guesses exist.
+    const primaryKey = round ? songKey(round.song) : null;
+    const matches = [...bySong.values()].sort((a, b) =>
+      Number(songKey(b) === primaryKey) - Number(songKey(a) === primaryKey) || a.at - b.at
+    ).slice(0, 8);
 
     const common = {
       video: { title: info.title, duration, id: info.id, url: info.webpageUrl, uploader: info.uploader },
       points,
       clipSeconds,
-      engines: [wantShazam ? 'shazam' : null, wantNetease ? 'netease' : null].filter(Boolean),
+      requestedEngine: engine,
+      engineErrors,
+      engines: [wantShazam && !shazamUnavailable ? 'shazam' : null, wantNetease ? 'netease' : null].filter(Boolean),
       engine: wantShazam ? 'shazam' : 'netease',
       elapsedMs: Date.now() - started,
     };
@@ -351,7 +408,8 @@ export async function identify(options = {}) {
       matches,
       cached: false,
     };
-    cache.put(key, result, { file: cache.cacheFile(env) });
+    // Retry transient engine failures next time instead of caching a degraded answer for 7 days.
+    if (!engineErrors.length) cache.put(key, result, { file: cache.cacheFile(env) });
     return result;
   } finally {
     try {

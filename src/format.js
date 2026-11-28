@@ -6,6 +6,8 @@
  * 否则用户唯一能做的就是再问一次。
  */
 
+import { songKey } from './pipeline/song-key.js';
+
 export function clock(seconds) {
   const n = Number(seconds);
   if (!Number.isFinite(n) || n < 0) return '?';
@@ -33,6 +35,8 @@ function linkLabel(url) {
 }
 
 export function formatResult(result) {
+  const engineErrors = Array.isArray(result?.engineErrors) ? result.engineErrors : [];
+  const warnings = engineErrors.map((error) => `- 引擎异常：${error.engine === 'shazam' ? 'Shazam' : '网易云'} — ${error.message}`);
   const video = result?.video ?? {};
   const heading = video.title ? `${video.title}${video.duration ? `（${clock(video.duration)}）` : ''}` : '这条视频';
 
@@ -50,6 +54,7 @@ export function formatResult(result) {
       '- 建议：用 at 参数指定更像有歌的时间点（秒），比如 at=75；或把 clipSeconds 调到 20 再试',
       errors.length ? `- 异常：${errors.slice(0, 3).join('；')}` : '',
       '- 注意：纯音乐、现场翻唱、太小声或混着人声的段落，Shazam 和网易云都可能认不出',
+      ...warnings,
     ].filter(Boolean).join('\n');
   }
 
@@ -67,7 +72,14 @@ export function formatResult(result) {
   if (song.cover) lines.push(`- 封面：${song.cover}`);
   if (song.shazamUrl) lines.push(`- Shazam：${song.shazamUrl}`);
   const engineCount = Array.isArray(result.engines) ? result.engines.length : 2;
-  const fixedEngineNote = engineCount === 1 ? '（设置页里固定只用这一个引擎）' : '';
+  const fixedEngine = result.requestedEngine
+    ? result.requestedEngine !== 'auto'
+    : engineCount === 1 && !engineErrors.length;
+  const fixedEngineNote = fixedEngine ? '（设置页里固定只用这一个引擎）' : '';
+  lines.push(...warnings);
+  if (result.requestedEngine === 'auto' && engineErrors.length) {
+    lines.push('- 自动模式：部分引擎异常，本次结果由其余可用识别结果提供');
+  }
   if (song.engine === 'netease') {
     lines.push(`- 引擎：网易云音乐（曲库里这一版是用户上传的 DJ 版/翻唱，跟原唱可能不同）${fixedEngineNote}`);
     if (song.url) lines.push(`- 网易云：${song.url}`);
@@ -87,20 +99,20 @@ export function formatResult(result) {
   // 两家引擎都指向同一首 → 基本可以信；只有一家认出来 → 提一句，别让用户白信
   const enginesOf = new Map();
   for (const m of matches) {
-    const k = `${m.title || ''}|${m.artist || ''}`;
+    const k = songKey(m);
     const set = enginesOf.get(k) ?? new Set();
-    set.add(m.engine ?? 'shazam');
+    for (const engine of m.engines ?? [m.engine ?? 'shazam']) set.add(engine);
     enginesOf.set(k, set);
   }
   const titleEngine = song.engine ?? 'shazam';
-  const agreed = enginesOf.get(`${song.title || ''}|${song.artist || ''}`)?.size > 1;
+  const agreed = enginesOf.get(songKey(song))?.size > 1;
   // 只有一个引擎在跑时（设置页固定了引擎），"另一家没认到"是理所当然的，别当噪音提醒
-  const dualEngine = engineCount > 1;
-  if (dualEngine && !agreed && titleEngine === 'netease' && matches.length) {
+  const dualEngine = !fixedEngine && (result.requestedEngine === 'auto' || engineCount > 1);
+  if (dualEngine && !agreed && titleEngine === 'netease' && matches.length && !engineErrors.some((error) => error.engine === 'shazam')) {
     lines.push('- 存疑：只有网易云认出来，Shazam 没认到同一首。串烧/翻唱视频里这是常态，建议对照着看一下');
   }
   if (matches.length > 1) {
-    lines.push('', `- 这条视频里扫到 ${matches.length} 首不同的歌（像是串烧/混剪，位置不同歌就不同）：`);
+    lines.push('', `- 这条视频里扫到 ${matches.length} 首歌曲/版本候选（可能是串烧、混剪或不同版本，请核对）：`);
     for (const m of matches.slice(0, 8)) {
       const stamp = m.at !== null && m.at !== undefined ? clock(m.at) : '?';
       const tail = [
