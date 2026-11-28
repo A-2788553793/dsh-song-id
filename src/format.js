@@ -77,6 +77,10 @@ export function formatResult(result) {
     : engineCount === 1 && !engineErrors.length;
   const fixedEngineNote = fixedEngine ? '（设置页里固定只用这一个引擎）' : '';
   lines.push(...warnings);
+  const clipErrors = (result.tried ?? []).filter((attempt) => attempt.stage === 'clip' && attempt.error);
+  for (const attempt of clipErrors.slice(0, 3)) {
+    lines.push(`- 切片异常：${clock(attempt.at)}${attempt.shift ? `×${attempt.shift}` : ''} — ${attempt.error}`);
+  }
   if (result.requestedEngine === 'auto' && engineErrors.length) {
     lines.push('- 自动模式：部分引擎异常，本次结果由其余可用识别结果提供');
   }

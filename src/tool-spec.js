@@ -37,7 +37,7 @@ export function songIdentifySpec() {
       },
       at: {
         type: 'number',
-        description: 'Start recognition at this many seconds (0-based). Use when you know where the song is.',
+        description: 'Start recognition at this many seconds (0-based, finite and non-negative, before the video ends). Invalid or out-of-range values are rejected; omit for automatic sampling.',
       },
       clips: {
         type: 'number',

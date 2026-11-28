@@ -49,3 +49,29 @@ test('bvOf 抽不到就是 null', () => {
   assert.equal(bvOf('https://www.bilibili.com/video/BV1xx411c7mD'), 'BV1xx411c7mD');
   assert.equal(bvOf('https://example.com/x'), null);
 });
+
+test('BV-like text in another site, query or hash cannot alias a Bilibili cache entry', () => {
+  const bilibili = cacheKey('https://www.bilibili.com/video/BV1xx411c7mD');
+  for (const url of [
+    'https://www.youtube.com/watch?v=other&ref=BV1xx411c7mD',
+    'https://example.com/BV1xx411c7mD',
+    'https://bilibili.com.evil.test/video/BV1xx411c7mD',
+    'https://notbilibili.com/video/BV1xx411c7mD',
+    'https://www.bilibili.com/watch?ref=BV1xx411c7mD',
+    'https://www.bilibili.com/video/BV1xx411c7mDX',
+    'https://www.bilibili.com/video/av123#BV1xx411c7mD',
+  ]) {
+    assert.equal(bvOf(url), null, url);
+    assert.notEqual(cacheKey(url), bilibili, url);
+  }
+  assert.equal(bvOf('BV1xx411c7mD'), 'BV1xx411c7mD');
+  assert.equal(bvOf('https://m.bilibili.com/video/BV1xx411c7mD/'), 'BV1xx411c7mD');
+});
+
+test('Bilibili part selector is parsed from query only and invalid selectors do not alias part one', () => {
+  const base = 'https://www.bilibili.com/video/BV1xx411c7mD';
+  assert.equal(cacheKey(base + '#?p=2'), cacheKey(base));
+  assert.equal(cacheKey(base + '?p=2#p=3'), 'bilibili:BV1xx411c7mD:p2');
+  assert.notEqual(cacheKey(base + '?p=oops'), cacheKey(base));
+  assert.equal(cacheKey('BV1xx411c7mD'), cacheKey(base));
+});

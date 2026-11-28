@@ -25,8 +25,16 @@ export function normalizeUrl(raw) {
 
 /** 从链接里抠出 BV 号（拿不到就 null）—— 只用于展示和缓存键的稳定化。 */
 export function bvOf(url) {
-  const m = /(BV[0-9A-Za-z]{10})/.exec(url);
-  return m ? m[1] : null;
+  if (BV.test(String(url))) return String(url);
+  try {
+    const parsed = new URL(url);
+    if (!/^https?:$/.test(parsed.protocol)
+      || !(parsed.hostname === 'bilibili.com' || parsed.hostname.endsWith('.bilibili.com'))) return null;
+    const match = /^\/video\/(BV[0-9A-Za-z]{10})\/?$/.exec(parsed.pathname);
+    return match ? match[1] : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -36,8 +44,10 @@ export function bvOf(url) {
 export function cacheKey(url) {
   const bv = bvOf(url);
   if (bv) {
-    const p = /[?&]p=(\d+)/.exec(url);
-    return `bilibili:${bv}${p ? `:p${p[1]}` : ''}`;
+    // Read only actual query parameters, never a p= fragment or unrelated embedded URL.
+    const p = BV.test(String(url)) ? null : new URL(url).searchParams.get('p');
+    if (p === null || /^\d+$/.test(p)) return `bilibili:${bv}${p !== null ? `:p${p}` : ''}`;
+    // Unrecognized part selectors keep the full URL key rather than aliasing the default part.
   }
   try {
     const u = new URL(url);

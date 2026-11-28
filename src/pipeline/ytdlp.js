@@ -9,6 +9,7 @@
 import { existsSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 
 export const COOKIES_ENV = 'DSH_VIDEO_COOKIES';
 
@@ -72,49 +73,165 @@ export function requireFfmpeg(env = process.env) {
   throw new Error('没找到 ffmpeg（切片段要用）。装一个并放进 PATH，或用 DSH_FFMPEG_PATH 指定。');
 }
 
+// Each stream retains at most 8 MiB, not 8 million UTF-16 code units.
+function outputCollector() {
+  const limit = 8 * 1024 * 1024;
+  const decoder = new StringDecoder('utf8');
+  let bytes = 0;
+  let textBytes = 0;
+  let text = '';
+  let truncated = false;
+  const append = (part) => {
+    const size = Buffer.byteLength(part);
+    if (size <= limit - textBytes) {
+      text += part;
+      textBytes += size;
+    } else {
+      truncated = true;
+      // Invalid UTF-8 can expand into replacement characters; cap that too.
+      const clipped = new StringDecoder('utf8').write(Buffer.from(part).subarray(0, limit - textBytes));
+      text += clipped;
+      textBytes += Buffer.byteLength(clipped);
+    }
+  };
+  return {
+    write(chunk) {
+      const take = Math.min(chunk.length, limit - bytes);
+      if (take < chunk.length) truncated = true;
+      if (take <= 0) return; // Keep draining the pipe, but retain nothing more.
+      bytes += take;
+      append(decoder.write(chunk.subarray(0, take)));
+    },
+    finish(markerNeeded = false) {
+      // At the byte cap, drop a partial final character rather than adding U+FFFD.
+      if (bytes < limit) append(decoder.end());
+      else if (textBytes < bytes) truncated = true;
+      if (truncated || markerNeeded) {
+        const marker = '\n[output truncated at 8 MiB]\n';
+        const available = limit - Buffer.byteLength(marker);
+        if (textBytes > available) truncated = true;
+        const prefix = new StringDecoder('utf8').write(
+          Buffer.from(text).subarray(0, available));
+        return prefix + marker;
+      }
+      return text;
+    },
+    get truncated() { return truncated; },
+  };
+}
+
 /**
- * 跑一个子进程，收集 stdout/stderr。
- * @returns {Promise<{stdout:string, stderr:string, code:number}>}
+ * 跑一个子进程，收集 stdout/stderr；超时后先清理进程树再拒绝。
+ * Truncation is marked in-band and turns an otherwise successful code into 1.
+ * @returns {Promise<{stdout:string, stderr:string, code:number, signal?:string, exitCode?:number|null, stdoutTruncated?:boolean, stderrTruncated?:boolean}>}
  */
 export function runProcess(bin, args, { timeoutMs = 120_000, env = process.env, cwd } = {}) {
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = spawn(bin, args, { windowsHide: true, env, cwd });
+      // POSIX owns a separate process group; Windows uses taskkill /T instead.
+      child = spawn(bin, args, { windowsHide: true, shell: false, detached: !IS_WIN, env, cwd });
     } catch (e) {
       reject(new Error(`起不来 ${bin}: ${e?.message ?? e}`));
       return;
     }
-    let stdout = '';
-    let stderr = '';
+    const stdout = outputCollector();
+    const stderr = outputCollector();
     let settled = false;
-    const limit = 8 * 1024 * 1024; // yt-dlp -J 的 formats 能很大，但 8MB 到头了
-
+    let closed = false;
+    let startError;
+    let timeoutError;
+    let cleanupDone = false;
+    let cleanupExpired = false;
+    let cleanupTimer;
+    let escalationTimer;
+    let killer;
+    const diagnostics = [];
+    const finish = (code, signal) => {
+      if (settled || (timeoutError && ((!closed && !cleanupExpired) || !cleanupDone))) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(cleanupTimer);
+      clearTimeout(escalationTimer);
+      if (timeoutError) {
+        timeoutError.message += `\n进程树清理：${diagnostics.join('; ') || 'close 已确认'}`;
+        timeoutError.cleanupDiagnostics = diagnostics;
+        reject(timeoutError);
+      } else if (startError) {
+        reject(startError);
+      } else {
+        const output = { stdout: stdout.finish(), stderr: stderr.finish(stdout.truncated) };
+        const truncated = stdout.truncated || stderr.truncated;
+        resolve({ ...output, code: truncated && code === 0 ? 1 : (code ?? 1),
+          ...(signal ? { signal } : {}),
+          ...(truncated ? { exitCode: code, stdoutTruncated: stdout.truncated, stderrTruncated: stderr.truncated } : {}) });
+      }
+    };
+    const killGroup = (signal) => {
+      if (!child.pid) return;
+      try { process.kill(-child.pid, signal); }
+      catch (e) { if (e.code !== 'ESRCH') diagnostics.push(`${signal}: ${e.message}`); }
+    };
     const timer = setTimeout(() => {
       if (settled) return;
-      settled = true;
-      try { child.kill(); } catch { /* ignore */ }
-      reject(new Error(`${path.basename(bin)} 超过 ${Math.round(timeoutMs / 1000)} 秒没结束（${args.slice(0, 2).join(' ')}…）`));
+      timeoutError = new Error(`${path.basename(bin)} 超过 ${Math.round(timeoutMs / 1000)} 秒没结束（${args.slice(0, 2).join(' ')}…）`);
+      // A bounded cleanup window, not an overall pipeline deadline.
+      cleanupTimer = setTimeout(() => {
+        diagnostics.push(`5000ms 兜底到期，close=${closed}；进程树退出未获完全确认`);
+        try { killer?.kill('SIGKILL'); } catch (e) { diagnostics.push(e.message); }
+        try { if (!closed) child.kill('SIGKILL'); } catch (e) { diagnostics.push(e.message); }
+        // Descendants may have escaped the group or retained inherited pipes.
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref();
+        killer?.unref();
+        cleanupDone = true;
+        cleanupExpired = true;
+        finish();
+      }, 5_000);
+      if (IS_WIN) {
+        try {
+          const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+          killer = spawn(taskkill, ['/PID', String(child.pid), '/T', '/F'],
+            { windowsHide: true, shell: false, stdio: 'ignore' });
+          killer.on('error', (e) => diagnostics.push(`taskkill 启动失败: ${e.message}`));
+          killer.on('close', (code, signal) => {
+            diagnostics.push(`taskkill code=${code}, signal=${signal || 'none'}`);
+            cleanupDone = true;
+            if (code !== 0 && !closed) {
+              try { child.kill('SIGKILL'); } catch (e) { diagnostics.push(e.message); }
+            }
+            finish();
+          });
+        } catch (e) {
+          diagnostics.push(`taskkill 启动失败: ${e.message}`);
+          cleanupDone = true;
+          try { child.kill('SIGKILL'); } catch (error) { diagnostics.push(error.message); }
+          finish();
+        }
+      } else {
+        killGroup('SIGTERM');
+        // Escalate even if the leader closes first: its children can ignore TERM.
+        escalationTimer = setTimeout(() => {
+          killGroup('SIGKILL');
+          diagnostics.push('POSIX process group: SIGTERM → SIGKILL');
+          cleanupDone = true;
+          finish();
+        }, 250);
+      }
     }, timeoutMs);
     timer.unref?.();
 
-    child.stdout?.on('data', (chunk) => {
-      if (stdout.length < limit) stdout += chunk.toString('utf8');
-    });
-    child.stderr?.on('data', (chunk) => {
-      if (stderr.length < limit) stderr += chunk.toString('utf8');
-    });
+    child.stdout?.on('data', (chunk) => stdout.write(chunk));
+    child.stderr?.on('data', (chunk) => stderr.write(chunk));
     child.on('error', (e) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(new Error(`跑 ${path.basename(bin)} 出错：${e?.message ?? e}`));
+      startError = new Error(`跑 ${path.basename(bin)} 出错：${e?.message ?? e}`);
+      // Spawn failure also emits close; don't race stream/process cleanup.
     });
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ stdout, stderr, code: code ?? 0 });
+    child.on('close', (code, signal) => {
+      closed = true;
+      finish(code, signal);
     });
   });
 }

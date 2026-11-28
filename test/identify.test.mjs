@@ -41,6 +41,7 @@ function fixture(t, behavior = {}) {
   };
   const cut = (name, source, options) => {
     record(name, { source, ...options });
+    if (behavior.cut) behavior.cut(name, source, options, state);
     assert.ok(sources.has(source), `cut uses a downloaded source: ${source}`);
     const row = { source, ...options, ratio: options.ratio ?? 1,
       at: sources.get(source).at + options.start };
@@ -394,6 +395,8 @@ test('legacy cache keys without the pipeline version prefix are never reused', a
   const legacyKey = `${cacheKey(URL)}|at=15|n=1|s=12|e=shazam`;
   putCache(legacyKey, { ok: true, song: song('Stale legacy result'), engine: 'shazam',
     playedAt: 999, matches: [], tried: [], shift: null }, { file: cacheFile(f.env) });
+  putCache(`v2|${legacyKey}`, { ok: true, song: song('Stale v2 result'), engine: 'shazam',
+    playedAt: 999, matches: [], tried: [], shift: null }, { file: cacheFile(f.env) });
   const seeded = JSON.parse(readFileSync(cacheFile(f.env), 'utf8'));
   assert.equal(seeded.entries[legacyKey].value.song.title, 'Stale legacy result', 'old-format entry is physically present');
   const result = await f.run({ engine: 'shazam', at: 15, clips: 1, noCache: false });
@@ -474,4 +477,95 @@ test('temporary run directories are cleaned after no match and download rejectio
   const broken = fixture(t, { downloadWhole() { throw new Error('mock download rejected'); } });
   await assert.rejects(broken.run(), /mock download rejected/);
   broken.assertClean();
+});
+
+test('invalid explicit at is rejected before invoking any external dependency', async (t) => {
+  const f = fixture(t);
+  for (const at of [-1, NaN, Infinity, '', ' ', 'bad', false, []]) {
+    await assert.rejects(f.run({ at }), /at.*有限秒数/);
+  }
+  for (const calls of Object.values(f.calls)) assert.equal(calls.length, 0);
+});
+
+test('out-of-range at is rejected before downloading rather than recognizing unrelated positions', async (t) => {
+  const f = fixture(t, { duration: 300 });
+  for (const at of [300, 301]) await assert.rejects(f.run({ at }), /超出视频时长/);
+  assert.equal(f.calls.probeMedia.length, 2);
+  for (const name of ['downloadWhole', 'downloadSection', 'cutClip', 'recognizeClips', 'matchNetease']) {
+    assert.equal(f.calls[name].length, 0);
+  }
+});
+
+test('null at means automatic samples and never bypasses the long-video guard', async (t) => {
+  const f = fixture(t, { shazam: (rows) => shazam(rows, [hit(0, song('Automatic'))]) });
+  assert.deepEqual((await f.run({ at: null })).points, [36, 126, 216]);
+  const long = fixture(t, { duration: 7200 });
+  await assert.rejects(long.run({ at: null }), /太长了/);
+  assert.equal(long.calls.downloadWhole.length, 0);
+  assert.equal(long.calls.downloadSection.length, 0);
+  f.assertClean();
+});
+
+test('clip failures remain diagnostic when all clips fail and no engine can run', async (t) => {
+  const f = fixture(t, { cut() { throw new Error('fixture ffmpeg failed'); } });
+  const result = await f.run({ at: 20, clips: 1 });
+  assert.equal(result.ok, false);
+  assert.equal(f.calls.recognizeClips.length, 0);
+  assert.equal(f.calls.matchNetease.length, 0);
+  assert.deepEqual(result.tried.map(({ at, shift, stage, error }) => ({ at, shift, stage, error })),
+    [1, 1.06, 1.12].map((ratio) => ({ at: 20, shift: ratio === 1 ? undefined : ratio,
+      stage: 'clip', error: 'fixture ffmpeg failed' })));
+  f.assertClean();
+});
+
+test('partial clip failure keeps real surviving indices and does not cache incomplete recognition', async (t) => {
+  const f = fixture(t, { cut(name, source, options) {
+    if (options.start === 36) throw new Error('first clip failed');
+  }, shazam: (rows) => shazam(rows, [hit(0, song('Surviving second clip'))]) });
+  const result = await f.run({ noCache: false });
+  assert.equal(result.ok, true);
+  assert.equal(result.playedAt, 126);
+  assert.ok(result.tried.some((attempt) => attempt.stage === 'clip' && attempt.at === 36));
+  assert.equal((await f.run({ noCache: false })).cached, false);
+  assert.equal(f.calls.probeMedia.length, 2);
+  f.assertClean();
+});
+
+test('cached Bilibili song never leaks to a different site containing the same BV text', async (t) => {
+  const f = fixture(t, { shazam: (rows) => shazam(rows, [hit(0, song('Fresh actual video'))]) });
+  putCache('v3|bilibili:BV1xx411c7mD|at=15|n=1|s=12|e=shazam',
+    { ok: true, song: song('Unrelated Bilibili recording'), matches: [], tried: [] }, { file: cacheFile(f.env) });
+  const result = await f.run({ url: 'https://www.youtube.com/watch?v=other&ref=BV1xx411c7mD',
+    engine: 'shazam', at: 15, clips: 1, noCache: false });
+  assert.equal(result.cached, false);
+  assert.equal(result.song.title, 'Fresh actual video');
+  assert.equal(f.calls.probeMedia.length, 1);
+  f.assertClean();
+});
+
+test('malformed cache entries and cache write failures cannot discard a recognized song', async (t) => {
+  const behavior = { shazam: (rows) => shazam(rows, [hit(0, song('Recognized despite cache'))]) };
+  const corrupt = fixture(t, behavior);
+  mkdirSync(path.dirname(cacheFile(corrupt.env)), { recursive: true });
+  writeFileSync(cacheFile(corrupt.env), JSON.stringify({ entries: Object.fromEntries(
+    Array.from({ length: 501 }, (_, index) => [String(index), null])) }));
+  assert.equal((await corrupt.run({ noCache: false })).song.title, 'Recognized despite cache');
+  const unwritable = fixture(t, behavior);
+  mkdirSync(cacheFile(unwritable.env), { recursive: true });
+  const result = await unwritable.run({ noCache: false });
+  assert.equal(result.ok, true);
+  assert.equal(result.song.title, 'Recognized despite cache');
+  corrupt.assertClean();
+  unwritable.assertClean();
+});
+
+test('a clip error without a message still prevents caching and receives fallback diagnostics', async (t) => {
+  const f = fixture(t, { cut(name, source, options) {
+    if (options.start === 36) throw new Error();
+  }, shazam: (rows) => shazam(rows, [hit(0, song('Surviving blank failure'))]) });
+  const result = await f.run({ noCache: false });
+  assert.equal(result.ok, true);
+  assert.match(result.tried.find((attempt) => attempt.stage === 'clip').error, /未提供错误详情/);
+  assert.equal((await f.run({ noCache: false })).cached, false);
+  f.assertClean();
 });

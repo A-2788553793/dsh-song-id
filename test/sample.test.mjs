@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { samplePoints } from '../src/pipeline/media.js';
+import { normalizeAt, samplePoints } from '../src/pipeline/media.js';
 
 test('默认三段铺在 12% / 42% / 72%', () => {
   const points = samplePoints({ duration: 1000, clips: 3, clipSeconds: 12 });
@@ -35,4 +35,31 @@ test('时长未知时退回 0', () => {
 test('clips 越界会被夹到 1..5', () => {
   assert.equal(samplePoints({ duration: 1000, clips: 99, clipSeconds: 12 }).length, 5);
   assert.equal(samplePoints({ duration: 1000, clips: 0, clipSeconds: 12 }).length, 1);
+});
+
+test('nullable timestamps preserve automatic sampling; numeric strings stay compatible', () => {
+  assert.equal(normalizeAt(null), null);
+  assert.equal(normalizeAt(undefined), null);
+  assert.equal(normalizeAt('12.5'), 12.5);
+  assert.deepEqual(samplePoints({ duration: 100, at: null }), [12, 42, 72]);
+});
+
+test('invalid explicit timestamps never silently become zero or automatic samples', () => {
+  for (const at of [-1, NaN, Infinity, -Infinity, '', ' ', 'bad', true, false, [], {}]) {
+    assert.throws(() => normalizeAt(at), /at.*有限秒数/);
+    assert.throws(() => samplePoints({ duration: 100, at }), /at.*有限秒数/);
+  }
+  for (const at of [100, 101, '999']) {
+    assert.throws(() => samplePoints({ duration: 100, at }), /超出视频时长/);
+  }
+});
+
+test('valid positions in the last second retain their precise requested time', () => {
+  assert.deepEqual(samplePoints({ duration: 100, at: 99.999, clips: 5 }), [99.999]);
+  const points = samplePoints({ duration: 0, at: 123.456 });
+  for (const [i, point] of points.entries()) assert.ok(Math.abs(point - [123.456, 135.456, 147.456][i]) < 1e-9);
+});
+
+test('very short videos do not produce duplicate automatic samples', () => {
+  assert.deepEqual(samplePoints({ duration: 3, clips: 5, clipSeconds: 12 }), [0]);
 });

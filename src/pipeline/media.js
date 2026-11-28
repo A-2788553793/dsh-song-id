@@ -52,6 +52,18 @@ function pickHasAudio(info) {
   return formats.some((f) => f?.acodec && f.acodec !== 'none');
 }
 
+/** Missing timestamps remain absent; reject explicit invalid inputs instead of recognizing another position. */
+export function normalizeAt(value) {
+  if (value === null || value === undefined) return null;
+  if ((typeof value !== 'number' && typeof value !== 'string')
+    || (typeof value === 'string' && !value.trim())) {
+    throw new Error('at 必须是大于或等于 0 的有限秒数。');
+  }
+  const at = Number(value);
+  if (!Number.isFinite(at) || at < 0) throw new Error('at 必须是大于或等于 0 的有限秒数。');
+  return at;
+}
+
 /**
  * 采样点：默认按比例铺在视频里，避开开头（logo/片头曲）和结尾（片尾字幕）。
  * 给了 at 就从 at 起连续取。
@@ -62,12 +74,16 @@ export function samplePoints({ duration, at, clips = 3, clipSeconds = 12 }) {
   const rawClips = Math.floor(Number(clips));
   const n = Number.isFinite(rawClips) ? Math.max(1, Math.min(5, rawClips)) : 3;
   const points = [];
+  at = normalizeAt(at);
+  if (at !== null && Number.isFinite(duration) && duration > 0 && at >= duration) {
+    throw new Error(`at=${at} 超出视频时长（${duration} 秒），请指定视频内的时间点。`);
+  }
 
-  if (Number.isFinite(at) && at >= 0) {
+  if (at !== null) {
     for (let i = 0; i < n; i += 1) {
       const start = at + i * span;
-      if (duration && start >= duration - 1) break;
-      points.push(Math.round(start * 100) / 100);
+      if (duration && start >= duration) break;
+      points.push(start);
     }
     if (points.length) return points;
   }
@@ -77,7 +93,7 @@ export function samplePoints({ duration, at, clips = 3, clipSeconds = 12 }) {
   // 12% → 72%：开头有 logo/片头曲，结尾有字幕，两头都别浪费
   const ratios = n === 1 ? [0.4] : Array.from({ length: n }, (_, i) => 0.12 + (0.6 * i) / (n - 1));
   for (const r of ratios) points.push(Math.round(Math.min(last, duration * r) * 100) / 100);
-  return points;
+  return [...new Set(points)];
 }
 
 function findProduced(outDir, prefix) {

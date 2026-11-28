@@ -20,7 +20,7 @@ import path from 'node:path';
 import * as cache from './cache.js';
 import { cutClip, cutClipShifted } from './clips.js';
 import {
-  HARD_LIMIT, WHOLE_DOWNLOAD_LIMIT, downloadSection, downloadWhole, probeMedia, samplePoints,
+  HARD_LIMIT, WHOLE_DOWNLOAD_LIMIT, downloadSection, downloadWhole, normalizeAt, probeMedia, samplePoints,
 } from './media.js';
 import { matchNetease } from './netease.js';
 import { recognizeClips, extractSong } from './shazam.js';
@@ -107,11 +107,11 @@ async function identifyWithDependencies(deps, options = {}) {
   const engine = normalizeEngine(options.engine);
   const clips = clampInt(options.clips, 3, 1, 5);
   const clipSeconds = clampInt(options.clipSeconds, 12, 5, 30);
-  const at = Number.isFinite(Number(options.at)) ? Math.max(0, Number(options.at)) : null;
+  const at = normalizeAt(options.at);
   const cookies = options.cookies || env.DSH_VIDEO_COOKIES || null;
 
   // 引擎进了缓存键：同一时间点换个引擎问，答案可能完全不同，不能拿旧结果糊弄
-  const key = `v2|${cacheKey(url)}|at=${at ?? ''}|n=${clips}|s=${clipSeconds}|e=${engine}`;
+  const key = `v3|${cacheKey(url)}|at=${at ?? ''}|n=${clips}|s=${clipSeconds}|e=${engine}`;
   if (!options.noCache) {
     const cached = cache.get(key, { file: cache.cacheFile(env) });
     if (cached) return { ...cached, cached: true, elapsedMs: Date.now() - started };
@@ -211,7 +211,11 @@ async function identifyWithDependencies(deps, options = {}) {
       for (const item of plan) {
         try {
           made.push({ ...item, path: await makeClip(item.point, item.ratio) });
-        } catch { /* 某一段切不出来不该毁掉整轮 */ }
+        } catch (error) {
+          // Preserve the real point and failure reason even when every clip in a round fails.
+          tried.push({ at: item.point, shift: item.ratio !== 1 ? item.ratio : undefined,
+            ok: false, stage: 'clip', error: String(error?.message ?? error).trim() || '切片失败，未提供错误详情' });
+        }
       }
       if (!made.length) return null;
       log(label);
@@ -409,7 +413,9 @@ async function identifyWithDependencies(deps, options = {}) {
       cached: false,
     };
     // Retry transient engine failures next time instead of caching a degraded answer for 7 days.
-    if (!engineErrors.length) cache.put(key, result, { file: cache.cacheFile(env) });
+    if (!engineErrors.length && !tried.some((attempt) => attempt.stage === 'clip')) {
+      cache.put(key, result, { file: cache.cacheFile(env) });
+    }
     return result;
   } finally {
     try {

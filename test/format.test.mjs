@@ -115,3 +115,9 @@ test('缓存文件坏了当空库，不抛', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('partial successful recognition still shows failed clip diagnostics', () => {
+  const text = formatResult({ ok: true, song: { title: 'Surviving song', artist: 'Artist' },
+    tried: [{ at: 12, shift: 1.06, stage: 'clip', error: 'ffmpeg failed' }] });
+  assert.match(text, /切片异常：0:12×1.06 — ffmpeg failed/);
+});
