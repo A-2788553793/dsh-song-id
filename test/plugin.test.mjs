@@ -55,3 +55,15 @@ test('apply 不依赖 @deepseek-ai/dsh-tools（装进 profile 后也解析不到
   assert.equal(registered.length, 1);
   assert.equal(registered[0].name, 'song_identify');
 });
+
+test('execute forwards AbortSignal from execution context to identify', async () => {
+  const registered = [];
+  const ctx = { tools: { register: (t) => { registered.push(t); return () => {}; } }, logger: { error() {}, debug() {} } };
+  await plugin.apply(ctx);
+  const controller = new AbortController();
+  controller.abort(new Error('host cancelled execution'));
+  await assert.rejects(
+    registered[0].execute({ url: 'BV1xx411c7mD', at: 10 }, { signal: controller.signal }),
+    /host cancelled execution/,
+  );
+});

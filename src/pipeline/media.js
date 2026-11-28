@@ -128,9 +128,13 @@ export async function downloadWhole(bin, url, { outDir, cookies, timeoutMs = 240
 }
 
 /** 只下 [start, start+seconds) 这一段。失败抛错，由调用方决定要不要回退。 */
-export async function downloadSection(bin, url, { start, seconds, outDir, cookies, timeoutMs = 180_000, signal } = {}) {
+export async function downloadSection(bin, url, { start, seconds, outDir, cookies, timeoutMs = 180_000, signal, tag } = {}) {
   const end = start + seconds;
-  const template = path.join(outDir, `seg-${Math.round(start)}.%(ext)s`);
+  const suffix = tag !== undefined && tag !== null
+    ? String(tag).replace(/[^0-9A-Za-z_-]/g, '_')
+    : String(start).replace(/[^0-9A-Za-z_-]/g, '_');
+  const prefix = `seg-${suffix}.`;
+  const template = path.join(outDir, `${prefix}%(ext)s`);
   const args = [
     '-f', 'bestaudio/best', '--no-playlist', '--no-warnings',
     ...cookiesArgs(cookies),
@@ -138,7 +142,7 @@ export async function downloadSection(bin, url, { start, seconds, outDir, cookie
     '-o', template, url,
   ];
   const { stderr, code } = await runProcess(bin, args, { timeoutMs, signal });
-  const file = findProduced(outDir, `seg-${Math.round(start)}.`);
+  const file = findProduced(outDir, prefix);
   if (code !== 0 || !file) throw new Error(explainYtdlpError(stderr) || '区间下载失败。');
   return file;
 }

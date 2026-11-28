@@ -40,8 +40,9 @@ async function main() {
     bad('ffmpeg', '不在 PATH 上（切片要用）。装一个并放进 PATH，或设 DSH_FFMPEG_PATH');
   } else {
     try {
-      const { stdout } = await runProcess(ffmpeg, ['-version'], { timeoutMs: 20_000 });
-      ok('ffmpeg', stdout.split(/\r?\n/)[0]);
+      const { stdout, code } = await runProcess(ffmpeg, ['-version'], { timeoutMs: 20_000 });
+      if (code === 0) ok('ffmpeg', stdout.split(/\r?\n/)[0]);
+      else bad('ffmpeg', `跑 -version 失败（退出码 ${code}）：${ffmpeg}`);
     } catch (e) {
       bad('ffmpeg', e?.message ?? String(e));
     }

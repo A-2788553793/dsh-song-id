@@ -28,14 +28,14 @@ function parsePayload(stdout, stderr) {
  * @param {string[]} clips  本地片段路径，按想尝试的顺序
  * @returns {Promise<{hit:object|null, hits:object[], tried:object[]}>} hits 是所有命中（含 hit 本身）
  */
-export async function recognizeClips({ python, vendor, clips, timeoutMs = 150_000, retryMiss = false, signal }) {
+export async function recognizeClips({ python, vendor, clips, env = process.env, timeoutMs = 150_000, retryMiss = false, signal }) {
   if (!clips.length) return { hit: null, hits: [], tried: [] };
   const args = [SCRIPT, ...clips];
   if (retryMiss) args.push('--retry-miss');
   const { stdout, stderr, code } = await runProcess(python, args, {
     // PYTHONIOENCODING 是双保险：recognize.py 自己也会 reconfigure，但 python 如果有
     // 早期 warning/异常先落到 stderr，那时 reconfigure 还没执行。
-    env: { ...process.env, PYTHONPATH: vendor, PYTHONIOENCODING: 'utf-8' },
+    env: { ...env, PYTHONPATH: vendor, PYTHONIOENCODING: 'utf-8' },
     timeoutMs,
     signal,
   });

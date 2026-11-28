@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { parseNeteasePayload, selectWindows } from '../src/pipeline/netease.js';
+import { matchNetease, parseNeteasePayload, selectWindows } from '../src/pipeline/netease.js';
 
 test('parseNeteasePayload 把网易云结果压成统一的小对象', () => {
   const json = {
@@ -51,4 +51,38 @@ test('selectWindows skips out-of-range offsets for short clips', () => {
   assert.deepEqual(selectWindows(7), [0, 6]);
   assert.deepEqual(selectWindows(12), [0, 6]);
   assert.deepEqual(selectWindows(undefined), [0, 6]);
+});
+
+test('matchNetease enforces overall timeoutMs budget and aborts slow requests', async () => {
+  const pcm = new Float32Array(8000);
+  await assert.rejects(
+    matchNetease({
+      ffmpeg: 'mock-ffmpeg',
+      clips: ['a.mp3', 'b.mp3'],
+      workDir: '.',
+      clipSeconds: 5,
+      timeoutMs: 60,
+      _toPcm: async () => pcm,
+      _generateFp: async () => 'mock-fp',
+      _query: (_fp, { signal }) => new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }),
+    }),
+    /网易云识别超过/,
+  );
+});
+
+test('matchNetease respects external AbortSignal', async () => {
+  const controller = new AbortController();
+  controller.abort(new Error('outer cancel'));
+  await assert.rejects(
+    matchNetease({
+      ffmpeg: 'mock-ffmpeg',
+      clips: ['a.mp3'],
+      workDir: '.',
+      clipSeconds: 5,
+      signal: controller.signal,
+    }),
+    /outer cancel/,
+  );
 });

@@ -143,3 +143,28 @@ test('非本机请求一律 403', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('POST 超大请求体返回 413，JSON 数组返回 400', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'songid-route-'));
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = dir;
+  try {
+    const { ctx, routes } = makeCtx();
+    await plugin.apply(ctx);
+    const handler = routes.get('/api/song-id/settings');
+
+    const hugeRes = makeResponse();
+    await handler(makeRequest({ method: 'POST', body: JSON.stringify({ engine: 'a'.repeat(70 * 1024) }) }), hugeRes);
+    assert.equal(hugeRes.code, 413);
+    assert.equal(JSON.parse(hugeRes.body).ok, false);
+
+    const arrayRes = makeResponse();
+    await handler(makeRequest({ method: 'POST', body: '["netease"]' }), arrayRes);
+    assert.equal(arrayRes.code, 400);
+    assert.equal(JSON.parse(arrayRes.body).ok, false);
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

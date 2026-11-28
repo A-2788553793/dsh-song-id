@@ -8,7 +8,8 @@
  * 同步读写：文件只有一行 JSON，且只在用户点选设置页时发生，异步写反而要处理竞态。
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -37,12 +38,19 @@ export function readSettings(env = process.env) {
   }
 }
 
-/** 合并写：以后再加字段时不会把已有偏好冲掉。 */
+/** 合并写：以后再加字段时不会把已有偏好冲掉；经临时文件原子替换避免半截 JSON。 */
 export function writeSettings(env = process.env, patch = {}) {
   const next = { ...readSettings(env), ...patch };
   next.engine = normalizeEngine(next.engine);
   const file = settingsFile(env);
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  const directory = path.dirname(file);
+  mkdirSync(directory, { recursive: true });
+  const tempFile = path.join(directory, `.${path.basename(file)}.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(tempFile, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
+    renameSync(tempFile, file);
+  } finally {
+    try { unlinkSync(tempFile); } catch { /* 已重命名或无需清理 */ }
+  }
   return next;
 }

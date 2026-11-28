@@ -59,7 +59,7 @@ function loadAfp() {
 }
 
 /** 把 mp3 片段（从 offset 秒起）转成 Float32 PCM（3 秒 / 8 kHz / 单声道），喂给指纹器。 */
-async function toPcm(ffmpeg, clipPath, rawPath, offset = 0, { signal } = {}) {
+async function toPcm(ffmpeg, clipPath, rawPath, offset = 0, { timeoutMs = 30_000, signal } = {}) {
   const { stderr, code } = await runProcess(ffmpeg, [
     '-hide_banner', '-loglevel', 'error', '-y',
     ...(offset > 0 ? ['-ss', String(offset)] : []),
@@ -68,7 +68,7 @@ async function toPcm(ffmpeg, clipPath, rawPath, offset = 0, { signal } = {}) {
     '-ac', '1', '-ar', String(SAMPLE_RATE),
     '-f', 'f32le',
     rawPath,
-  ], { timeoutMs: 30_000, signal });
+  ], { timeoutMs, signal });
   if (code !== 0) {
     const tail = String(stderr || '').trim().split(/\r?\n/).slice(-2).join(' / ');
     throw new Error(`ffmpeg 转 PCM 失败：${tail}`);
@@ -139,34 +139,80 @@ export function parseNeteasePayload(json) {
  * @returns {Promise<{results:{index:number, songs:object[]}[], tried:{index:number, ok:boolean, error?:string}[]}>}
  *   results 只含"认出来了"的片段，每个片段最多取接口返回的前 3 条候选。
  */
-export async function matchNetease({ ffmpeg, clips, workDir, clipSeconds, timeoutMs = 90_000, log = () => {}, signal }) {
+export async function matchNetease({
+  ffmpeg, clips, workDir, clipSeconds, timeoutMs = 90_000, log = () => {}, signal,
+  _toPcm = toPcm, _generateFp, _query = query,
+}) {
   const results = [];
   const tried = [];
   if (!clips.length) return { results, tried };
 
   const started = Date.now();
+  const limit = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 90_000;
+  const expiresAt = started + limit;
+  const controller = new AbortController();
+  const timeoutError = () => new Error(`网易云识别超过 ${Math.max(1, Math.round(limit / 1000))} 秒，已中止。`);
+  const onExternalAbort = () => {
+    const reason = signal.reason;
+    controller.abort(reason instanceof Error ? reason : new Error(String(reason || '识曲已取消。')));
+  };
+  if (signal) {
+    if (signal.aborted) onExternalAbort();
+    else signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    if (!controller.signal.aborted) controller.abort(timeoutError());
+  }, limit);
+  timer.unref?.();
+
+  const localSignal = controller.signal;
+  const remaining = (capMs) => {
+    const left = expiresAt - Date.now();
+    if (localSignal.aborted || left <= 0) {
+      if (!localSignal.aborted) controller.abort(timeoutError());
+      const reason = localSignal.reason;
+      throw reason instanceof Error ? reason : timeoutError();
+    }
+    return Math.max(1, Math.min(capMs, left));
+  };
+
   const windows = selectWindows(clipSeconds);
   let cursor = 0;
 
   const worker = async () => {
     while (cursor < clips.length) {
-      if (signal?.aborted) break;
+      if (localSignal.aborted) {
+        const reason = localSignal.reason;
+        throw reason instanceof Error ? reason : timeoutError();
+      }
       const index = cursor;
       cursor += 1;
       const found = [];
       let lastError = '';
       for (const offset of windows) {
-        if (signal?.aborted) break;
+        if (localSignal.aborted) {
+          const reason = localSignal.reason;
+          throw reason instanceof Error ? reason : timeoutError();
+        }
         const raw = `${workDir}/ncm-${index}-${offset}.raw`;
         try {
-          const pcm = await toPcm(ffmpeg, clips[index], raw, offset, { signal });
+          const pcm = await _toPcm(ffmpeg, clips[index], raw, offset, {
+            timeoutMs: remaining(30_000),
+            signal: localSignal,
+          });
           // 片段比窗口短（例如只剩最后几秒）时就没有意义了
           if (pcm.length < SAMPLE_RATE) continue;
-          const fp = await loadAfp().GenerateFP(pcm);
-          const json = await query(fp, { timeoutMs: Math.min(timeoutMs, 15_000), signal });
+          const fp = _generateFp ? await _generateFp(pcm) : await loadAfp().GenerateFP(pcm);
+          const json = await _query(fp, {
+            timeoutMs: remaining(15_000),
+            signal: localSignal,
+          });
           found.push(...parseNeteasePayload(json));
         } catch (e) {
-          if (signal?.aborted) throw e;
+          if (localSignal.aborted) {
+            const reason = localSignal.reason;
+            throw reason instanceof Error ? reason : e;
+          }
           lastError = String(e?.message ?? e);
         }
       }
@@ -185,7 +231,19 @@ export async function matchNetease({ ffmpeg, clips, workDir, clipSeconds, timeou
     }
   };
 
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, clips.length) }, worker));
-  log(`网易云识别 ${clips.length} 段，用时 ${Date.now() - started}ms`);
-  return { results: results.sort((a, b) => a.index - b.index), tried };
+  try {
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, clips.length) }, worker));
+    if (localSignal.aborted) {
+      const reason = localSignal.reason;
+      throw reason instanceof Error ? reason : timeoutError();
+    }
+    log(`网易云识别 ${clips.length} 段，用时 ${Date.now() - started}ms`);
+    return {
+      results: results.sort((a, b) => a.index - b.index),
+      tried: tried.sort((a, b) => a.index - b.index),
+    };
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onExternalAbort);
+  }
 }

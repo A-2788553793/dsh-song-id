@@ -3,7 +3,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -71,6 +71,7 @@ test('文件里是陌生值时的落盘会被规范成 auto', () => {
     const next = writeSettings(env, {});
     assert.equal(next.engine, 'auto');
     assert.equal(next.keep, 1);
+    assert.deepEqual(readdirSync(path.dirname(file)), ['settings.json']);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

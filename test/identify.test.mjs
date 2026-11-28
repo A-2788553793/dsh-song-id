@@ -53,8 +53,11 @@ function fixture(t, behavior = {}) {
     requireFfmpeg(inputEnv) { record('requireFfmpeg', inputEnv); return 'mock-ffmpeg'; },
     async probeMedia(bin, url, options) {
       record('probeMedia', { bin, url, ...options });
+      const webpageUrl = typeof behavior.webpageUrl === 'function'
+        ? behavior.webpageUrl(url, state)
+        : (behavior.webpageUrl ?? url);
       return { title: 'Fixture video', duration: behavior.duration ?? 300, id: 'fixture',
-        webpageUrl: url, uploader: 'Fixture uploader', hasAudio: true };
+        webpageUrl, uploader: 'Fixture uploader', hasAudio: true };
     },
     async downloadWhole(bin, url, options) {
       record('downloadWhole', { bin, url, ...options });
@@ -594,5 +597,122 @@ test('total timeoutMs aborts slow recognition and cleans up temporary directory'
     },
   });
   await assert.rejects(f.run({ timeoutMs: 80 }), /识曲总耗时超过/);
+  f.assertClean();
+});
+
+test('explicit netease with original-speed hit skips pitch-shifted rounds', async (t) => {
+  const f = fixture(t, {
+    netease: (rows) => netease(rows, [ncmHit(0, song('Direct NetEase hit'))]),
+  });
+  const result = await f.run({ engine: 'netease', at: 15, clips: 1 });
+  assert.equal(result.ok, true);
+  assert.equal(result.song.title, 'Direct NetEase hit');
+  assert.equal(f.calls.matchNetease.length, 1);
+  assert.equal(f.calls.cutClipShifted.length, 0);
+  f.assertClean();
+});
+
+test('auto round-2 supplemental Shazam scan skips redundant NetEase calls', async (t) => {
+  const f = fixture(t, {
+    shazam: (rows, call) => shazam(rows, call === 2 ? [hit(0, song('Round 2 Shazam'))] : []),
+    netease: (rows, call) => netease(rows, call === 1 ? [ncmHit(0, song('Round 1 NetEase'))] : []),
+  });
+  const result = await f.run();
+  assert.equal(result.song.title, 'Round 2 Shazam');
+  assert.equal(f.calls.recognizeClips.length, 2);
+  assert.equal(f.calls.matchNetease.length, 1, 'round 2 only supplements Shazam and should not re-run NetEase');
+  f.assertClean();
+});
+
+test('short URL and canonical webpageUrl share cache entries', async (t) => {
+  const shortUrl = 'https://b23.tv/mockShort1';
+  const canonicalUrl = 'https://www.bilibili.com/video/BV1xx411c7mD';
+  const f = fixture(t, {
+    webpageUrl: canonicalUrl,
+    shazam: (rows) => shazam(rows, [hit(0, song('Canonical Cached Song'))]),
+  });
+  // First call with short link populates both short and canonical keys
+  const first = await f.run({ url: shortUrl, engine: 'shazam', at: 10, clips: 1, noCache: false });
+  assert.equal(first.cached, false);
+  assert.equal(f.calls.downloadWhole.length, 1);
+
+  // Subsequent call with canonical BV link hits cache directly without probing
+  const second = await f.run({ url: canonicalUrl, engine: 'shazam', at: 10, clips: 1, noCache: false });
+  assert.equal(second.cached, true);
+  assert.equal(second.song.title, 'Canonical Cached Song');
+  assert.equal(f.calls.probeMedia.length, 1);
+
+  // A different short link resolving to the same canonical URL reuses cache after probe without downloading
+  const third = await f.run({ url: 'https://b23.tv/mockShort2', engine: 'shazam', at: 10, clips: 1, noCache: false });
+  assert.equal(third.cached, true);
+  assert.equal(third.song.title, 'Canonical Cached Song');
+  assert.equal(f.calls.probeMedia.length, 2);
+  assert.equal(f.calls.downloadWhole.length, 1);
+  f.assertClean();
+});
+
+test('concurrent clipping preserves plan order and passes custom env to recognizeClips', async (t) => {
+  const f = fixture(t, {
+    shazam: (rows) => shazam(rows, [hit(0, song('Ordered first'))]),
+  });
+  // Wrap cutClip with reversed delays so later clips resolve before earlier ones
+  const baseCut = f.calls.cutClip;
+  const custom = createIdentifier({
+    requireYtdlp: () => 'mock-yt-dlp',
+    requireFfmpeg: () => 'mock-ffmpeg',
+    probeMedia: async (_bin, url) => ({
+      title: 'Order test', duration: 300, id: 'ord', webpageUrl: url, uploader: 'u', hasAudio: true,
+    }),
+    downloadWhole: async (_bin, _url, { outDir }) => {
+      const file = path.join(outDir, 'whole.mock');
+      writeFileSync(file, 'mock');
+      return file;
+    },
+    cutClip: async (_bin, _src, options) => {
+      const delay = options.start === 36 ? 40 : options.start === 126 ? 15 : 0;
+      await new Promise((r) => setTimeout(r, delay));
+      writeFileSync(options.out, 'clip');
+      return options.out;
+    },
+    resolvePython: async () => 'mock-python',
+    ensureVendor: async () => ({ dir: 'mock-vendor' }),
+    recognizeClips: async (options) => {
+      assert.equal(options.env, f.env);
+      // Clip paths must preserve original point order [36, 126, 216]
+      assert.deepEqual(
+        options.clips.map((c) => path.basename(c)),
+        ['c-36-1.mp3', 'c-126-1.mp3', 'c-216-1.mp3'],
+      );
+      return { hits: [hit(0, song('Ordered first'))], tried: options.clips.map((_, index) => ({ index })) };
+    },
+    extractSong: (entry) => entry.track,
+  });
+  assert.equal(baseCut.length, 0);
+  const result = await custom({ url: URL, env: f.env, engine: 'shazam', noCache: true });
+  assert.equal(result.ok, true);
+  assert.equal(result.playedAt, 36);
+});
+
+test('long section download failure aborts sibling download before falling back to downloadWhole', async (t) => {
+  let siblingAborted = false;
+  const f = fixture(t, {
+    duration: 3000,
+    downloadSection(options, state) {
+      if (state.calls.downloadSection.length === 1) {
+        return new Promise((resolve, reject) => {
+          options.signal.addEventListener('abort', () => {
+            siblingAborted = true;
+            reject(options.signal.reason);
+          }, { once: true });
+        });
+      }
+      throw new Error('section 2 failed immediately');
+    },
+    shazam: (rows) => shazam(rows, [hit(0, song('Fallback whole'))]),
+  });
+  const result = await f.run({ engine: 'shazam' });
+  assert.equal(result.ok, true);
+  assert.equal(siblingAborted, true, 'sibling section download should be aborted when another section fails');
+  assert.equal(f.calls.downloadWhole.length, 1);
   f.assertClean();
 });

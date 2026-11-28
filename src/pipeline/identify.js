@@ -50,6 +50,25 @@ const SHIFT_POINTS = 5;
 /** 默认端到端总超时（与 tool-spec.js 声明一致，留出清理余量）。 */
 const DEFAULT_TOTAL_TIMEOUT_MS = 300_000;
 
+/** 并发上限：本地 ffmpeg 切片和长视频区间下载各有限流，既提速又不打爆 CPU/站点。 */
+const CLIP_CONCURRENCY = 3;
+const SECTION_CONCURRENCY = 2;
+
+/** 限流并发映射，结果严格保留原数组下标顺序。 */
+async function mapLimit(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const run = async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await worker(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, run));
+  return results;
+}
+
 function createDeadline(timeoutMs, externalSignal) {
   const controller = new AbortController();
   const limit = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
@@ -153,8 +172,6 @@ export const identify = createIdentifier();
  *   engine?:'auto'|'shazam'|'netease', env?:object, log?:Function, noCache?:boolean}} options
  */
 async function identifyWithDependencies(deps, options = {}) {
-  const { requireYtdlp, requireFfmpeg, probeMedia, downloadWhole, downloadSection,
-    cutClip, cutClipShifted, resolvePython, ensureVendor, recognizeClips, matchNetease, extractSong } = deps;
   const env = options.env ?? process.env;
   const log = options.log ?? (() => {});
   const started = Date.now();
@@ -166,10 +183,12 @@ async function identifyWithDependencies(deps, options = {}) {
   const clipSeconds = clampInt(options.clipSeconds, 12, 5, 30);
   const at = normalizeAt(options.at);
   const cookies = options.cookies || env.DSH_VIDEO_COOKIES || null;
+  const noCache = Boolean(options.noCache);
 
   // 引擎进了缓存键：同一时间点换个引擎问，答案可能完全不同，不能拿旧结果糊弄
-  const key = `v3|${cacheKey(url)}|at=${at ?? ''}|n=${clips}|s=${clipSeconds}|e=${engine}`;
-  if (!options.noCache) {
+  const makeCacheKey = (targetUrl) => `v3|${cacheKey(targetUrl)}|at=${at ?? ''}|n=${clips}|s=${clipSeconds}|e=${engine}`;
+  const key = makeCacheKey(url);
+  if (!noCache) {
     const cached = cache.get(key, { file: cache.cacheFile(env) });
     if (cached) return { ...cached, cached: true, elapsedMs: Date.now() - started };
   }
@@ -177,7 +196,7 @@ async function identifyWithDependencies(deps, options = {}) {
   const deadline = createDeadline(options.timeoutMs, options.signal);
   try {
     return await runIdentify(deps, {
-      url, engine, clips, clipSeconds, at, cookies, key, env, log, started, deadline,
+      url, engine, clips, clipSeconds, at, cookies, noCache, key, makeCacheKey, env, log, started, deadline,
     });
   } finally {
     deadline.dispose();
@@ -187,7 +206,7 @@ async function identifyWithDependencies(deps, options = {}) {
 async function runIdentify(deps, ctx) {
   const { requireYtdlp, requireFfmpeg, probeMedia, downloadWhole, downloadSection,
     cutClip, cutClipShifted, resolvePython, ensureVendor, recognizeClips, matchNetease, extractSong } = deps;
-  const { url, engine, clips, clipSeconds, at, cookies, key, env, log, started, deadline } = ctx;
+  const { url, engine, clips, clipSeconds, at, cookies, noCache, key, makeCacheKey, env, log, started, deadline } = ctx;
   const { signal } = deadline;
 
   deadline.check();
@@ -196,6 +215,16 @@ async function runIdentify(deps, ctx) {
 
   log('读视频信息…');
   const info = await probeMedia(ytdlp, url, { cookies, timeoutMs: deadline.budget(60_000), signal });
+  const canonicalKey = info.webpageUrl ? makeCacheKey(info.webpageUrl) : key;
+  // 短链（如 b23.tv）解析出规范链接后再查一次缓存，命中就省去下载与识曲
+  if (!noCache && canonicalKey !== key) {
+    const cached = cache.get(canonicalKey, { file: cache.cacheFile(env) });
+    if (cached) {
+      cache.put(key, cached, { file: cache.cacheFile(env) });
+      return { ...cached, cached: true, elapsedMs: Date.now() - started };
+    }
+  }
+
   const duration = info.duration;
   if (!info.hasAudio) throw new Error('这个视频没有音轨，识别不了。');
   if (duration > HARD_LIMIT && at === null) {
@@ -219,21 +248,35 @@ async function runIdentify(deps, ctx) {
 
     if (duration && duration > WHOLE_DOWNLOAD_LIMIT) {
       log('视频较长，只取需要的片段…');
+      const sectionController = new AbortController();
+      const onOuterAbort = () => sectionController.abort(signal.reason);
+      if (signal.aborted) onOuterAbort();
+      else signal.addEventListener('abort', onOuterAbort, { once: true });
       try {
-        for (const point of points) {
+        const downloaded = await mapLimit(points, SECTION_CONCURRENCY, async (point, index) => {
           deadline.check();
-          const file = await downloadSection(ytdlp, url, {
-            start: point, seconds: clipSeconds + 1, outDir: work, cookies,
-            timeoutMs: deadline.budget(180_000), signal,
-          });
-          sections.push({ point, path: file });
-        }
+          if (sectionController.signal.aborted) throw sectionController.signal.reason;
+          try {
+            const file = await downloadSection(ytdlp, url, {
+              start: point, seconds: clipSeconds + 1, outDir: work, cookies,
+              timeoutMs: deadline.budget(180_000), signal: sectionController.signal,
+              tag: `${index}-${point}`,
+            });
+            return { point, path: file };
+          } catch (err) {
+            if (!sectionController.signal.aborted) sectionController.abort(err);
+            throw err;
+          }
+        });
+        sections.push(...downloaded);
       } catch (e) {
         if (signal.aborted) throw e;
         log(`区间下载失败（${e?.message ?? e}），改成整段下载…`);
         source = await downloadWhole(ytdlp, url, {
           outDir: work, cookies, timeoutMs: deadline.budget(240_000), signal,
         });
+      } finally {
+        signal.removeEventListener('abort', onOuterAbort);
       }
     } else {
       log('取音频…');
@@ -292,19 +335,30 @@ async function runIdentify(deps, ctx) {
       return shazamPreparation;
     };
 
-    const runRound = async (label, plan, { retryMiss = false } = {}) => {
+    const runRound = async (label, plan, { retryMiss = false, runShazam = wantShazam, runNetease = wantNetease } = {}) => {
       deadline.check();
-      const made = [];
-      for (const item of plan) {
+      const outcomes = await mapLimit(plan, CLIP_CONCURRENCY, async (item) => {
         deadline.check();
         try {
-          made.push({ ...item, path: await makeClip(item.point, item.ratio) });
+          return { ok: true, item: { ...item, path: await makeClip(item.point, item.ratio) } };
         } catch (error) {
           if (signal.aborted) throw error;
-          // Preserve the real point and failure reason even when every clip in a round fails.
-          tried.push({ at: item.point, shift: item.ratio !== 1 ? item.ratio : undefined,
-            ok: false, stage: 'clip', error: String(error?.message ?? error).trim() || '切片失败，未提供错误详情' });
+          return {
+            ok: false,
+            attempt: {
+              at: item.point,
+              shift: item.ratio !== 1 ? item.ratio : undefined,
+              ok: false,
+              stage: 'clip',
+              error: String(error?.message ?? error).trim() || '切片失败，未提供错误详情',
+            },
+          };
         }
+      });
+      const made = [];
+      for (const outcome of outcomes) {
+        if (outcome.ok) made.push(outcome.item);
+        else tried.push(outcome.attempt);
       }
       if (!made.length) return null;
       deadline.check();
@@ -313,22 +367,22 @@ async function runIdentify(deps, ctx) {
 
       // 两个引擎并行：Shazam（Apple 曲库）与网易云（用户可上传曲库，DJ 版/翻唱/AI 版多）。
       // 任何一个挂掉都不该拖垮另一个，所以各自 catch 成空结果。
-      // 设置页选了单引擎时，另一个直接给空结果 —— 后续合并逻辑不用改。
+      // 设置页选了单引擎（或仅补扫 Shazam）时，另一个直接给空结果 —— 后续合并逻辑不用改。
       const emptyShazam = { ok: true, hit: null, hits: [], tried: [] };
       const emptyNetease = { ok: true, results: [], tried: [] };
       const [shazamSide, neteaseSide] = await Promise.all([
-        wantShazam
+        runShazam
           ? (async () => {
             const prepared = await prepareShazam();
             if (!prepared) return emptyShazam;
             return recognizeClips({
-              ...prepared, clips: clipPaths, retryMiss,
+              ...prepared, clips: clipPaths, env, retryMiss,
               timeoutMs: deadline.budget(150_000), signal,
             });
           })()
             .then((r) => ({ ...r, ok: true }), (e) => ({ ok: false, error: e, hit: null, hits: [], tried: [] }))
           : Promise.resolve(emptyShazam),
-        wantNetease
+        runNetease
           ? matchNetease({
             ffmpeg, clips: clipPaths, workDir: work, clipSeconds, log,
             timeoutMs: deadline.budget(90_000), signal,
@@ -423,6 +477,8 @@ async function runIdentify(deps, ctx) {
         const scanned = await runRound(
           `原速未获得可靠命中，再补扫 ${scanPoints.length} 个位置…`,
           scanPoints.map((p) => ({ point: p, ratio: 1 })),
+          // 已有原速网易云命中时，本轮只补扫 Shazam，避免冗余再跑一遍网易云
+          { runNetease: !needsShazamScan && wantNetease },
         );
         if (scanned && (!round || scanned.song.engine === 'shazam')) round = scanned;
       }
@@ -430,9 +486,10 @@ async function runIdentify(deps, ctx) {
 
     // 轮 3：变调。两种情况要跑：
     //   a) 原速全没中 —— 整条视频就是降调/变速版；
-    //   b) 只有网易云认出来了 —— 网易云原速的误配率不低（实测会蹦出完全无关的歌），
+    //   b) 自动模式下只有网易云认出来了 —— 网易云原速的误配率不低（实测会蹦出完全无关的歌），
     //      而它变调后又常常指向真正的 DJ 版。这时不替换主答案，只把变调结果并进候选。
-    if (!round || round.song?.engine === 'netease') {
+    //      用户显式选了「仅网易云」且原速已命中时，不额外白跑变调。
+    if (!round || (engine === 'auto' && round.song?.engine === 'netease')) {
       // With section-only audio, never invent new timestamps for existing bytes.
       const candidates = !source
         ? [...new Set(sections.map((section) => section.point))]
@@ -514,7 +571,9 @@ async function runIdentify(deps, ctx) {
     };
     // Retry transient engine failures next time instead of caching a degraded answer for 7 days.
     if (!engineErrors.length && !tried.some((attempt) => attempt.stage === 'clip')) {
-      cache.put(key, result, { file: cache.cacheFile(env) });
+      const file = cache.cacheFile(env);
+      cache.put(key, result, { file });
+      if (canonicalKey !== key) cache.put(canonicalKey, result, { file });
     }
     return result;
   } finally {

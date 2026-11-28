@@ -46,9 +46,12 @@ async function registerAll(ctx) {
   // 从插件目录解析不到（这正是 dsh-qwen-paint 踩过的坑），于是整个 apply 会抛错、
   // 工具一个都注册不上。ctx.tools.register() 要的就是普通对象，output.schema 自己写成
   // 标准 JSON Schema 即可，defineTool 只是帮开发者补默认值，不是必需品。
+  const spec = songIdentifySpec();
+  // 留 10 秒给进程树清理和临时目录回收，避免撞上宿主硬杀超时
+  const internalTimeoutMs = Math.max(30_000, (spec.timeoutMs ?? 300_000) - 10_000);
   const tool = {
-    ...songIdentifySpec(),
-    async execute(args) {
+    ...spec,
+    async execute(args, execCtx) {
       // 引擎偏好在设置页里选（自动 / 只 Shazam / 只网易云），每次执行现读，
       // 用户改完设置不必重启 DSH。
       const settings = readSettings(process.env);
@@ -59,6 +62,8 @@ async function registerAll(ctx) {
         clipSeconds: args?.clipSeconds,
         cookies: args?.cookies,
         engine: normalizeEngine(args?.engine ?? settings.engine),
+        signal: execCtx?.signal,
+        timeoutMs: internalTimeoutMs,
         log: (message) => ctx?.logger?.debug?.(`[dsh-song-id] ${message}`),
       });
       return { text: formatResult(result) };
@@ -88,8 +93,13 @@ function registerSettingsRoute(ctx) {
         }
         try {
           if (String(req?.method ?? 'GET').toUpperCase() === 'POST') {
-            const body = await readJsonBody(req);
-            if (body === null || typeof body !== 'object') {
+            const parsed = await readJsonBody(req);
+            if (parsed.tooLarge) {
+              respondJson(res, { ok: false, reason: 'body too large' }, 413);
+              return;
+            }
+            const body = parsed.body;
+            if (body === null || typeof body !== 'object' || Array.isArray(body)) {
               respondJson(res, { ok: false, reason: 'body must be a JSON object' }, 400);
               return;
             }
@@ -156,11 +166,13 @@ function respondJson(res, body, code = 200) {
   }
 }
 
-/** 读请求体（设置只有一个字段，64KB 足够；超了就当空）。 */
+/** 读请求体（设置只有一个字段，64KB 足够；超限明确返回 tooLarge）。 */
 function readJsonBody(req) {
+  const MAX_BYTES = 64 * 1024;
   return new Promise((resolve) => {
     const chunks = [];
     let size = 0;
+    let tooLarge = false;
     let done = false;
     const finish = (value) => {
       if (done) return;
@@ -169,18 +181,27 @@ function readJsonBody(req) {
     };
     req?.on?.('data', (chunk) => {
       size += chunk.length;
-      if (size <= 64 * 1024) chunks.push(chunk);
+      if (size > MAX_BYTES) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(chunk);
     });
     req?.on?.('end', () => {
+      if (tooLarge) {
+        finish({ body: null, tooLarge: true });
+        return;
+      }
       try {
-        finish(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        finish({ body: JSON.parse(Buffer.concat(chunks).toString('utf8')), tooLarge: false });
       } catch {
-        finish(null);
+        finish({ body: null, tooLarge: false });
       }
     });
-    req?.on?.('error', () => finish(null));
+    req?.on?.('error', () => finish({ body: null, tooLarge: false }));
     // 客户端半路断开时 on('end') 不会来，别把 handler 挂死
-    req?.on?.('close', () => finish(null));
+    req?.on?.('close', () => finish({ body: null, tooLarge: false }));
   });
 }
 
